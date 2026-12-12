@@ -1,0 +1,663 @@
+export interface LocalChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  timestamp: string;
+}
+
+const KNOWN_SITES: Record<string, string> = {
+  google: 'https://www.google.com',
+  youtube: 'https://www.youtube.com',
+  gmail: 'https://mail.google.com',
+  outlook: 'https://outlook.live.com',
+  hotmail: 'https://outlook.live.com',
+  drive: 'https://drive.google.com',
+  'google drive': 'https://drive.google.com',
+  docs: 'https://docs.google.com',
+  'google docs': 'https://docs.google.com',
+  sheets: 'https://sheets.google.com',
+  'google sheets': 'https://sheets.google.com',
+  meet: 'https://meet.google.com',
+  'google meet': 'https://meet.google.com',
+  'agenda google': 'https://calendar.google.com',
+  'google calendar': 'https://calendar.google.com',
+  github: 'https://github.com',
+  gitlab: 'https://gitlab.com',
+  chatgpt: 'https://chatgpt.com',
+  claude: 'https://claude.ai',
+  gemini: 'https://gemini.google.com',
+  whatsapp: 'https://web.whatsapp.com',
+  'whatsapp web': 'https://web.whatsapp.com',
+  instagram: 'https://www.instagram.com',
+  facebook: 'https://www.facebook.com',
+  linkedin: 'https://www.linkedin.com',
+  x: 'https://x.com',
+  twitter: 'https://x.com',
+  tiktok: 'https://www.tiktok.com',
+  reddit: 'https://www.reddit.com',
+  netflix: 'https://www.netflix.com',
+  'prime video': 'https://www.primevideo.com',
+  disney: 'https://www.disneyplus.com',
+  'disney+': 'https://www.disneyplus.com',
+  'spotify web': 'https://open.spotify.com',
+  twitch: 'https://www.twitch.tv',
+  'mercado livre': 'https://www.mercadolivre.com.br',
+  amazon: 'https://www.amazon.com.br',
+  shopee: 'https://shopee.com.br',
+  magalu: 'https://www.magazineluiza.com.br',
+  g1: 'https://g1.globo.com',
+  globo: 'https://www.globo.com',
+  uol: 'https://www.uol.com.br',
+  wikipedia: 'https://pt.wikipedia.org',
+  stackoverflow: 'https://stackoverflow.com',
+  'stack overflow': 'https://stackoverflow.com',
+  vercel: 'https://vercel.com',
+  supabase: 'https://supabase.com',
+  figma: 'https://www.figma.com',
+  canva: 'https://www.canva.com',
+  notion: 'https://www.notion.so',
+  trello: 'https://trello.com',
+  jira: 'https://www.atlassian.com/software/jira',
+  'gov.br': 'https://www.gov.br',
+  gov: 'https://www.gov.br',
+};
+
+function normalizeText(text: string): string {
+  return text
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ');
+}
+
+function stripConversationalFillers(raw: string): string {
+  let cleaned = raw.trim().replace(/[?!.]+$/g, '').trim();
+
+  const leadingPatterns = [
+    /^(?:oi|ol[aá]|hey|ei)\s*,?\s+/i,
+    /^cortana\s*,?\s+/i,
+    /^por favor\s*,?\s+/i,
+    /^(?:voc[eê]\s+)?(?:pode|poderia|consegue)\s+(?:por favor\s+)?/i,
+    /^(?:eu\s+)?(?:quero|queria|preciso)\s+(?:que\s+voc[eê]\s+)?/i,
+    /^(?:tem como|faz favor de|faz o favor de)\s+/i,
+    /^me\s+(?=abre|abra|abrir|mostra|mostrar|l[eê]|ler|diz|dizer|fala|falar)/i,
+  ];
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const pattern of leadingPatterns) {
+      const next = cleaned.replace(pattern, '').trim();
+      if (next !== cleaned && next.length > 0) {
+        cleaned = next;
+        changed = true;
+      }
+    }
+  }
+
+  const trailingPatterns = [
+    /\s*,?\s*(?:por favor|pra mim|para mim|agora|fazendo favor|pfv)$/i,
+  ];
+  for (const pattern of trailingPatterns) {
+    cleaned = cleaned.replace(pattern, '').trim();
+  }
+
+  return cleaned;
+}
+
+function stripArticleAndNounPrefix(target: string, extraNouns: string[] = []): string {
+  let result = target.trim();
+  for (const noun of extraNouns) {
+    const rx = new RegExp(`^(?:o|a)?\\s*${noun}\\s+(?:do|da|de)?\\s*`, 'i');
+    result = result.replace(rx, '').trim();
+  }
+  result = result.replace(/^(?:o|a|os|as|um|uma)\s+/i, '').trim();
+  return result;
+}
+
+function resolveSiteUrl(rawTarget: string): string | null {
+  const cleaned = stripArticleAndNounPrefix(rawTarget, ['site', 'p[aá]gina', 'portal', 'link']);
+  const norm = normalizeText(cleaned);
+
+  if (KNOWN_SITES[norm]) {
+    return KNOWN_SITES[norm];
+  }
+
+  if (/^(?:https?:\/\/)?localhost(?::\d+)?(?:\/\S*)?$/i.test(cleaned)) {
+    return /^https?:\/\//i.test(cleaned) ? cleaned : `http://${cleaned}`;
+  }
+
+  if (/^(?:https?:\/\/)?(?:127\.0\.0\.1|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:\/\S*)?$/i.test(cleaned)) {
+    return /^https?:\/\//i.test(cleaned) ? cleaned : `http://${cleaned}`;
+  }
+
+  if (/^(?:https?:\/\/)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/\S*)?$/i.test(cleaned)) {
+    return /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
+  }
+
+  return null;
+}
+
+function evaluateSafeMath(rawInput: string): number | null {
+  const expr = rawInput
+    .replace(/[x×]/gi, '*')
+    .replace(/[÷]/g, '/')
+    .replace(/,/g, '.')
+    .trim();
+
+  if (!expr || !/\d/.test(expr) || !/[+\-*/]/.test(expr)) {
+    return null;
+  }
+  if (!/^[\d+\-*/().\s]+$/.test(expr)) {
+    return null;
+  }
+
+  const tokens = expr.match(/\d+(?:\.\d+)?|[+\-*/()]/g);
+  if (!tokens || tokens.length === 0) return null;
+
+  let pos = 0;
+
+  const parseExpression = (): number => {
+    let left = parseTerm();
+    while (pos < tokens.length && (tokens[pos] === '+' || tokens[pos] === '-')) {
+      const op = tokens[pos++];
+      const right = parseTerm();
+      left = op === '+' ? left + right : left - right;
+    }
+    return left;
+  };
+
+  const parseTerm = (): number => {
+    let left = parseFactor();
+    while (pos < tokens.length && (tokens[pos] === '*' || tokens[pos] === '/')) {
+      const op = tokens[pos++];
+      const right = parseFactor();
+      if (op === '/') {
+        if (right === 0) throw new Error('DIVISION_BY_ZERO');
+        left /= right;
+      } else {
+        left *= right;
+      }
+    }
+    return left;
+  };
+
+  const parseFactor = (): number => {
+    const token = tokens[pos];
+    if (token === undefined) throw new Error('UNEXPECTED_END');
+    if (token === '+') {
+      pos++;
+      return parseFactor();
+    }
+    if (token === '-') {
+      pos++;
+      return -parseFactor();
+    }
+    if (token === '(') {
+      pos++;
+      const val = parseExpression();
+      if (tokens[pos] !== ')') throw new Error('MISMATCHED_PAREN');
+      pos++;
+      return val;
+    }
+    const num = Number(token);
+    if (!Number.isFinite(num)) throw new Error('INVALID_NUMBER');
+    pos++;
+    return num;
+  };
+
+  try {
+    const value = parseExpression();
+    if (pos !== tokens.length || !Number.isFinite(value)) {
+      return null;
+    }
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+export async function executeLocalCommand(
+  rawText: string,
+): Promise<{ reply: string; actionDone: boolean }> {
+  const original = rawText.trim();
+  if (!original) {
+    return { reply: 'Digite uma mensagem ou comando para eu executar por aqui.', actionDone: false };
+  }
+
+  const text = stripConversationalFillers(original);
+  const lower = text.toLowerCase();
+  const norm = normalizeText(text);
+
+  // 1. Saudacoes, agradecimentos e ajuda
+  if (
+    /^(oi|ola|e ai|eai|bom dia|boa tarde|boa noite|tudo bem|como vai|hello|hi)$/.test(norm)
+  ) {
+    return {
+      reply:
+        'Oi! Estou no Modo Texto Local (sem uso de IA). Posso abrir programas, navegadores, sites, soluções e pastas, consultar agenda/notas e acionar o Claude Code. O que você precisa?',
+      actionDone: true,
+    };
+  }
+
+  if (/^(obrigado|obrigada|valeu|brigadao|show|perfeito|beleza|top)$/.test(norm)) {
+    return {
+      reply: 'Por nada! Se precisar abrir mais alguma solução, programa ou site, é só mandar aqui.',
+      actionDone: true,
+    };
+  }
+
+  if (/\b(ajuda|comandos|o que voce faz)\b/.test(norm)) {
+    return {
+      reply:
+        'Sem IA eu continuo executando ações locais: "abre o chrome", "abre youtube", "abre github no edge", "abre solução cortana", "abre a calculadora", "pesquisa previsão do tempo", "agenda", "anota ...", "lembra que ...", "abre downloads".',
+      actionDone: true,
+    };
+  }
+
+  // 2. Hora, data e calculo matematico simples
+  if (/\b(que horas|horario|hora atual)\b/.test(norm)) {
+    const hora = new Intl.DateTimeFormat('pt-BR', {
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(new Date());
+    return { reply: `Agora são ${hora}.`, actionDone: true };
+  }
+
+  if (/\b(que dia|data de hoje|qual a data)\b/.test(norm) && !norm.includes('agenda')) {
+    const data = new Intl.DateTimeFormat('pt-BR', { dateStyle: 'full' }).format(new Date());
+    return { reply: `Hoje é ${data}.`, actionDone: true };
+  }
+
+  const mathMatch = /^(?:quanto\s+[eé]|calcula|calcular|resolve|resolver)?\s*([\d+\-*/().,\sx×÷]+)$/i.exec(
+    text,
+  );
+  if (mathMatch) {
+    const calculated = evaluateSafeMath(mathMatch[1]);
+    if (calculated !== null) {
+      const formatted = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 6 }).format(
+        calculated,
+      );
+      return { reply: `O resultado é ${formatted}.`, actionDone: true };
+    }
+  }
+
+  // 3. Painel, Memorias, Notas, Agenda, Skills e Rotinas
+  if (/^(?:abre|abra|abrir)?\s*(?:o\s+)?painel$/.test(norm)) {
+    window.cortana.openPanel();
+    return { reply: 'Painel da Cortana aberto.', actionDone: true };
+  }
+
+  if (/^(?:minhas memorias|listar memorias|ver memorias|o que voce lembra)$/.test(norm)) {
+    const items = await window.cortana.getMemories();
+    if (items.length === 0) {
+      return { reply: 'Ainda não há memórias salvas.', actionDone: true };
+    }
+    return {
+      reply: `Suas memórias: ${items.map((m) => m.content).join('; ')}.`,
+      actionDone: true,
+    };
+  }
+
+  const rememberMatch = /^(?:lembra|lembrar)\s+(?:que\s+)?(.+)/i.exec(text);
+  if (rememberMatch) {
+    await window.cortana.addMemory(rememberMatch[1].trim());
+    return { reply: 'Guardado na sua memória.', actionDone: true };
+  }
+
+  if (/^(?:abre|abra|abrir)?\s*(?:a\s+)?pasta\s+(?:de\s+)?notas$/.test(norm)) {
+    const res = await window.cortana.openNotesFolder();
+    return {
+      reply: res.ok ? 'Pasta de notas aberta.' : String(res.erro ?? 'Não consegui abrir a pasta de notas.'),
+      actionDone: Boolean(res.ok),
+    };
+  }
+
+  if (/^(?:listar notas|minhas notas|ver notas)$/.test(norm)) {
+    const notes = await window.cortana.listNotes();
+    if (notes.length === 0) {
+      return { reply: 'Você ainda não tem notas salvas.', actionDone: true };
+    }
+    return {
+      reply: `Notas disponíveis: ${notes.map((n) => n.title).join(', ')}.`,
+      actionDone: true,
+    };
+  }
+
+  const saveNoteMatch = /^(?:anota|anotar|salva nota|salvar nota)\s+([^:]+):\s*(.+)$/i.exec(text);
+  if (saveNoteMatch) {
+    const nome = saveNoteMatch[1].trim();
+    const conteudo = saveNoteMatch[2].trim();
+    await window.cortana.saveNote(nome, conteudo, 'anexar');
+    return { reply: `Anotado em ${nome}.`, actionDone: true };
+  }
+
+  if (/^(?:anota|anotar)\s+(.+)/i.test(lower)) {
+    const content = text.replace(/^(?:anota|anotar)\s+/i, '').trim();
+    await window.cortana.saveNote('agenda', content, 'anexar');
+    return { reply: 'Anotado na sua nota agenda.', actionDone: true };
+  }
+
+  const readNoteMatch = /^(?:l[eê]|ler|mostra|mostrar|abre|abra|abrir)\s+(?:a\s+)?nota\s+(.+)$/i.exec(
+    text,
+  );
+  if (readNoteMatch) {
+    const noteName = readNoteMatch[1].trim();
+    const res = await window.cortana.readNote(noteName);
+    if (res.ok && typeof res.conteudo === 'string') {
+      return { reply: `Nota ${noteName}: ${res.conteudo.trim()}`, actionDone: true };
+    }
+    return { reply: String(res.erro ?? `Nota "${noteName}" não encontrada.`), actionDone: false };
+  }
+
+  if (/\b(agenda|compromissos)\b/.test(norm)) {
+    const res = await window.cortana.readNote('agenda');
+    if (res.ok && typeof res.conteudo === 'string') {
+      const lines = res.conteudo
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l && !l.startsWith('#'));
+      if (lines.length === 0) {
+        return { reply: 'Sua nota de agenda está vazia no momento.', actionDone: true };
+      }
+      return {
+        reply: `Seus compromissos na agenda: ${lines.join('; ')}.`,
+        actionDone: true,
+      };
+    }
+    return { reply: 'Ainda não há compromissos na nota agenda.', actionDone: true };
+  }
+
+  if (/^(?:abre|abra|abrir)?\s*(?:a\s+)?pasta\s+(?:de\s+)?skills$/.test(norm)) {
+    const res = await window.cortana.openSkillsFolder();
+    return {
+      reply: res.ok ? 'Pasta de skills aberta.' : String(res.erro ?? 'Não consegui abrir a pasta de skills.'),
+      actionDone: Boolean(res.ok),
+    };
+  }
+
+  if (/^(?:listar skills|minhas skills|ver skills)$/.test(norm)) {
+    const skills = await window.cortana.listSkills();
+    if (skills.length === 0) {
+      return { reply: 'Nenhuma skill encontrada.', actionDone: true };
+    }
+    return {
+      reply: `Skills disponíveis: ${skills.map((s) => s.title).join(', ')}.`,
+      actionDone: true,
+    };
+  }
+
+  const readSkillMatch = /^(?:l[eê]|ler|mostra|mostrar|abre|abra|abrir)\s+(?:a\s+)?skill\s+(.+)$/i.exec(
+    text,
+  );
+  if (readSkillMatch) {
+    const skillName = readSkillMatch[1].trim();
+    const res = await window.cortana.readSkill(skillName);
+    if (res.ok && typeof res.conteudo === 'string') {
+      return { reply: `Skill ${skillName}: ${res.conteudo.trim()}`, actionDone: true };
+    }
+    return { reply: String(res.erro ?? `Skill "${skillName}" não encontrada.`), actionDone: false };
+  }
+
+  if (/^(?:listar rotinas|minhas rotinas|ver rotinas)$/.test(norm)) {
+    const routines = await window.cortana.listRoutines();
+    if (routines.length === 0) {
+      return { reply: 'Você não tem rotinas agendadas.', actionDone: true };
+    }
+    const summary = routines
+      .map((r) => `${r.title} (${r.time}, ${r.enabled ? 'ativa' : 'pausada'})`)
+      .join('; ');
+    return { reply: `Rotinas: ${summary}.`, actionDone: true };
+  }
+
+  const toggleRoutineMatch = /^(pausar|desativar|ativar|retomar)\s+(?:a\s+)?rotina\s+(.+)$/i.exec(
+    text,
+  );
+  if (toggleRoutineMatch) {
+    const enable = /^(ativar|retomar)$/i.test(toggleRoutineMatch[1]);
+    const identifier = toggleRoutineMatch[2].trim();
+    const res = await window.cortana.toggleRoutine(identifier, enable);
+    if (res.ok) {
+      return {
+        reply: `Rotina "${identifier}" ${enable ? 'ativada' : 'pausada'}.`,
+        actionDone: true,
+      };
+    }
+    return { reply: String(res.erro ?? `Não encontrei a rotina "${identifier}".`), actionDone: false };
+  }
+
+  // 4. Salvar arquivo na Area de Trabalho e Claude Code
+  const desktopFileMatch =
+    /^(?:salva|salvar)\s+(?:na\s+[aá]rea de trabalho|no\s+desktop)\s+([^:]+):\s*(.+)$/i.exec(text);
+  if (desktopFileMatch) {
+    const nomeArquivo = desktopFileMatch[1].trim();
+    const conteudo = desktopFileMatch[2].trim();
+    const res = await window.cortana.salvarArquivoDesktop(nomeArquivo, conteudo);
+    if (res.ok) {
+      return {
+        reply: `Arquivo ${String(res.nomeArquivo)} salvo na Área de Trabalho.`,
+        actionDone: true,
+      };
+    }
+    return { reply: String(res.erro ?? 'Não consegui salvar o arquivo.'), actionDone: false };
+  }
+
+  if (/^(?:status\s+(?:do\s+)?claude(?:\s+code)?|claude(?:\s+code)?\s+status)$/.test(norm)) {
+    const st = await window.cortana.getClaudeCodeStatus();
+    if (st.ativo) {
+      return {
+        reply: `Claude Code ativo no projeto "${st.projeto}" (${st.ultimoPasso ?? 'em andamento'}).`,
+        actionDone: true,
+      };
+    }
+    return { reply: 'O Claude Code não está executando nenhuma tarefa no momento.', actionDone: true };
+  }
+
+  const claudeMatch =
+    /^(?:claude code|pede pro claude(?: code)?|cria(?:r)?(?:\s+um)?\s+site)\s+(.+)/i.exec(text);
+  if (claudeMatch) {
+    const pedido = claudeMatch[1].trim();
+    const slug =
+      pedido
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 28) || 'site-cortana';
+    const res = await window.cortana.startClaudeCode(slug, pedido);
+    if (res.ok) {
+      return {
+        reply: `Claude Code iniciado em segundo plano no projeto ${String(res.projeto)}.`,
+        actionDone: true,
+      };
+    }
+    return { reply: String(res.erro ?? 'Não consegui iniciar o Claude Code.'), actionDone: false };
+  }
+
+  // 5. Pesquisas na web
+  const youtubeSearchMatch =
+    /^(?:pesquisa|pesquisar|busca|buscar|procura|procurar)\s+(?:por\s+)?(.+?)\s+no\s+youtube$/i.exec(
+      text,
+    );
+  if (youtubeSearchMatch) {
+    const query = youtubeSearchMatch[1].trim();
+    const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
+    const res = await window.cortana.abrirNoNavegadorPadrao(url);
+    return {
+      reply: res.ok
+        ? `Abri a pesquisa "${query}" no YouTube.`
+        : String(res.erro ?? 'Não consegui abrir a pesquisa no YouTube.'),
+      actionDone: Boolean(res.ok),
+    };
+  }
+
+  const googleSearchMatch =
+    /^(?:pesquisa|pesquisar|busca|buscar|procura|procurar)\s+(?:por\s+|sobre\s+)?(.+?)(?:\s+no\s+google)?$/i.exec(
+      text,
+    );
+  if (googleSearchMatch) {
+    const query = googleSearchMatch[1].trim();
+    const url = `https://www.google.com/search?q=${encodeURIComponent(query)}`;
+    const res = await window.cortana.abrirNoNavegadorPadrao(url);
+    return {
+      reply: res.ok
+        ? `Abri a pesquisa "${query}" no Google.`
+        : String(res.erro ?? 'Não consegui abrir a pesquisa no Google.'),
+      actionDone: Boolean(res.ok),
+    };
+  }
+
+  // 6. Chrome da Cortana
+  if (/^(?:abre|abra|abrir)?\s*(?:o\s+)?chrome\s+da\s+cortana$/.test(norm)) {
+    const res = await window.cortana.openCortanaChrome();
+    return {
+      reply: res.ok ? 'Chrome da Cortana aberto.' : String(res.erro ?? 'Falha ao abrir Chrome da Cortana.'),
+      actionDone: Boolean(res.ok),
+    };
+  }
+
+  const cortanaChromeSiteMatch =
+    /^(?:abre|abra|abrir)\s+(.+?)\s+no\s+chrome\s+da\s+cortana$/i.exec(text) ??
+    /^chrome\s+(.+)$/i.exec(text);
+  if (cortanaChromeSiteMatch) {
+    const rawTarget = cortanaChromeSiteMatch[1].trim();
+    const siteUrl = resolveSiteUrl(rawTarget);
+    if (siteUrl) {
+      const res = await window.cortana.chromeAbrir(siteUrl);
+      return {
+        reply: res.ok ? `Abri ${siteUrl} no Chrome da Cortana.` : String(res.erro ?? 'Falha ao abrir site.'),
+        actionDone: Boolean(res.ok),
+      };
+    }
+  }
+
+  // 7. Abrir site em navegador especifico
+  const siteInBrowserMatch =
+    /^(?:abre|abra|abrir|acessa|acessar|entra(?:\s+no|\s+na)?|vai\s+para|ir\s+para)\s+(.+?)\s+no\s+(google chrome|chrome|microsoft edge|edge|mozilla firefox|firefox|mozilla|brave browser|brave|opera gx|opera|navegador(?:\s+padr[aã]o)?)$/i.exec(
+      text,
+    );
+  if (siteInBrowserMatch) {
+    const rawSite = siteInBrowserMatch[1].trim();
+    const browser = siteInBrowserMatch[2].trim();
+    const siteUrl = resolveSiteUrl(rawSite);
+    const finalUrl =
+      siteUrl ?? `https://www.google.com/search?q=${encodeURIComponent(stripArticleAndNounPrefix(rawSite, ['site']))}`;
+    const res = await window.cortana.abrirNoNavegadorPadrao(finalUrl, browser);
+    return {
+      reply: res.ok
+        ? siteUrl
+          ? `Abri ${siteUrl} no ${browser}.`
+          : `Pesquisei "${rawSite}" no ${browser}.`
+        : String(res.erro ?? `Não consegui abrir no ${browser}.`),
+      actionDone: Boolean(res.ok),
+    };
+  }
+
+  // 8. Abrir pasta conhecida ou caminho de pasta
+  const knownFolderMatch =
+    /^(?:abre|abra|abrir)\s+(?:a\s+pasta\s+)?(downloads|transfer[eê]ncias|[aá]rea de trabalho|desktop|documentos|imagens|fotos|m[uú]sicas|v[ií]deos|usu[aá]rio|home)$/i.exec(
+      text,
+    );
+  if (knownFolderMatch) {
+    const folder = knownFolderMatch[1].trim();
+    const res = await window.cortana.abrirPasta(folder);
+    return {
+      reply: res.ok ? `Abri a pasta ${folder}.` : String(res.erro ?? 'Não consegui abrir a pasta.'),
+      actionDone: Boolean(res.ok),
+    };
+  }
+
+  const diskFolderMatch = /^(?:abre|abra|abrir)\s+(?:a\s+pasta\s+)?([a-zA-Z]:\\.+)$/i.exec(text);
+  if (
+    diskFolderMatch &&
+    !/\.(sln|slnx|code-workspace|exe|lnk)$/i.test(diskFolderMatch[1].trim())
+  ) {
+    const folder = diskFolderMatch[1].trim();
+    const res = await window.cortana.abrirPasta(folder);
+    return {
+      reply: res.ok ? `Abri a pasta ${folder}.` : String(res.erro ?? 'Não consegui abrir a pasta.'),
+      actionDone: Boolean(res.ok),
+    };
+  }
+
+  // 9. Abrir solucao ou projeto
+  const solutionMatch =
+    /^(?:abre|abra|abrir|carrega|carregar|inicia|iniciar)\s+(?:a\s+|o\s+)?(?:solu[çc][ãa]o|projeto|reposit[óo]rio|workspace)\s+(.+)$/i.exec(
+      text,
+    ) ??
+    /^(?:abre|abra|abrir|carrega|carregar)\s+(.+\.(?:sln|slnx|code-workspace))$/i.exec(text);
+  if (solutionMatch) {
+    const alvo = stripArticleAndNounPrefix(solutionMatch[1]);
+    const res = await window.cortana.abrirSolucao(alvo);
+    if (res.ok) {
+      return {
+        reply: `Abri ${String(res.nome ?? alvo)} (${String(res.caminho ?? 'sucesso')}).`,
+        actionDone: true,
+      };
+    }
+    return {
+      reply: String(res.erro ?? `Não encontrei a solução ou projeto "${alvo}".`),
+      actionDone: false,
+    };
+  }
+
+  // 10. Abrir site (URL, localhost ou site conhecido)
+  const openVerbMatch =
+    /^(?:abre|abra|abrir|acessa|acessar|entra(?:\s+no|\s+na)?|vai\s+para|ir\s+para|inicia|iniciar|executa|executar|roda|rodar|lan[çc]a|lan[çc]ar)\s+(.+)$/i.exec(
+      text,
+    );
+  const rawActionTarget = openVerbMatch ? openVerbMatch[1].trim() : text;
+  const resolvedSite = resolveSiteUrl(rawActionTarget);
+  if (resolvedSite) {
+    const res = await window.cortana.abrirNoNavegadorPadrao(resolvedSite);
+    return {
+      reply: res.ok ? `Abri ${resolvedSite} no navegador.` : String(res.erro ?? 'Falha ao abrir o site.'),
+      actionDone: Boolean(res.ok),
+    };
+  }
+
+  if (openVerbMatch && /\bsite\b/i.test(rawActionTarget)) {
+    const siteQuery = stripArticleAndNounPrefix(rawActionTarget, ['site', 'p[aá]gina', 'portal']);
+    const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(siteQuery)}`;
+    const res = await window.cortana.abrirNoNavegadorPadrao(searchUrl);
+    return {
+      reply: res.ok
+        ? `Não tinha o endereço direto de "${siteQuery}", então abri a busca no Google.`
+        : String(res.erro ?? 'Não consegui abrir o navegador.'),
+      actionDone: Boolean(res.ok),
+    };
+  }
+
+  // 11. Abrir navegador ou programa
+  if (openVerbMatch) {
+    const normRaw = normalizeText(rawActionTarget);
+    const appTarget =
+      normRaw === 'o navegador padrao' || normRaw === 'navegador padrao'
+        ? 'navegador padrao'
+        : stripArticleAndNounPrefix(rawActionTarget, [
+            'programa',
+            'aplicativo',
+            'app',
+            'navegador',
+            'browser',
+          ]);
+    const res = await window.cortana.abrirPrograma(appTarget);
+    if (res.ok) {
+      return {
+        reply: `Abri ${appTarget}.`,
+        actionDone: true,
+      };
+    }
+    return {
+      reply: String(res.erro ?? `Não encontrei "${appTarget}" para abrir.`),
+      actionDone: false,
+    };
+  }
+
+  // 12. Fallback amigavel em texto
+  return {
+    reply:
+      'Estou no Modo Texto Local (sem uso de IA). Você pode pedir em texto para abrir programas, navegadores, sites ou soluções (ex.: "abre o chrome", "abre youtube", "abre solução cortana", "pesquisa ...", "agenda").',
+    actionDone: false,
+  };
+}

@@ -1,0 +1,50 @@
+@import "tailwindcss";
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+.cortana-context-popover[popover] {
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  inset: auto;
+  overflow: visible;
+}
+
+.cortana-context-popover[popover]:is(:popover-open, .\:popover-open) {
+  display: block;
+}
+
+.local-chat-latest {
+  scroll-initial-target: nearest;
+}
+
+.local-chat-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+}
+
+.local-chat-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+
+.local-chat-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.local-chat-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 9999px;
+}
