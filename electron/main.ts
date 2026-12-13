@@ -1,3 +1,5 @@
+process.env.TZ = 'America/Sao_Paulo';
+
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -6,10 +8,14 @@ import {
   desktopCapturer,
   globalShortcut,
   ipcMain,
+  Menu,
+  nativeImage,
   protocol,
   screen,
   session,
+  Tray,
 } from 'electron';
+import { getBrasiliaClock } from './brasiliaTime';
 import {
   chromeAbrir,
   chromeClicar,
@@ -30,15 +36,33 @@ import {
   addUserApiKey,
   listMaskedKeys,
   markKeyCooldown,
+  onKeyPoolChanged,
   removeUserApiKey,
   resetAllKeyCooldowns,
+  resetKeyUsageStats,
+  setKeyDailyLimit,
+  setPreferredApiKey,
+  type CooldownKind,
 } from './keyPoolService';
-import { operarPrograma } from './computerUseService';
+import { analisarTela, operarPrograma } from './computerUseService';
+import {
+  controlWindowByName,
+  stripWindowCaptionAndFrame,
+  type WindowControlAction,
+} from './winInput';
+import {
+  disposeOverlayService,
+  refreshOverlayDisplay,
+  setOverlayActing,
+  setOverlayWatching,
+} from './overlayService';
 import { closeAllProjectServers } from './projectServer';
 import {
   buildRoutineExecutionPayload,
   createRoutine,
   deleteRoutine,
+  formatLocalDate,
+  formatLocalTime,
   getRoutineById,
   listRoutines,
   markRoutineManualRun,
@@ -78,6 +102,7 @@ import {
   getHistory,
   getMemories,
   getSettings,
+  searchPermanentMemory,
   updateAction,
   updateSettings,
   type ActionStatus,
@@ -89,16 +114,24 @@ import {
   abrirPasta,
   abrirPrograma,
   abrirSolucao,
+  ajustarVolume,
+  controlarMidia,
+  copiarParaClipboard,
+  lerClipboard,
+  minimizarTudo,
   salvarArquivoDesktop,
+  warmSystemCaches,
+  type MediaControlAction,
+  type VolumeControlAction,
 } from './systemService';
 import { createEphemeralToken } from './tokenService';
+import { pesquisarWeb } from './webSearchService';
 
 const WINDOW_WIDTH = 340;
 const WINDOW_HEIGHT = 490;
 const DIAGRAM_WIDTH = 410;
 const DIAGRAM_HEIGHT = 330;
-const DEFAULT_MARGIN_X = 24;
-const DEFAULT_MARGIN_Y = 20;
+const DEFAULT_BOTTOM_OFFSET_Y = 5; // + 8px (pb-2) = 13px entre a base da esfera e a barra de tarefas
 
 interface WindowPosition {
   x: number;
@@ -119,12 +152,17 @@ export interface LiveActionStatus {
 let mainWindow: BrowserWindow | null = null;
 let diagramWindow: BrowserWindow | null = null;
 let panelWindow: BrowserWindow | null = null;
+let onboardingWindow: BrowserWindow | null = null;
+let onboardingCompletedViaSubmit = false;
+let appIsQuitting = false;
 let diagramLoaded = false;
 let pendingDiagramPayload: DiagramPayload | null = null;
 let dragOrigin: WindowPosition | null = null;
+let hasCustomSessionPosition = false;
 let clearCurrentActionTimer: NodeJS.Timeout | null = null;
 let stopScheduler: (() => void) | null = null;
 let rendererLoaded = false;
+let startupGreetingDispatched = false;
 const pendingRoutineQueue: Array<RoutineExecutionPayload & { verifyOnly?: boolean }> = [];
 const routineAckListeners = new Set<(routineId: string) => void>();
 
@@ -141,55 +179,45 @@ protocol.registerSchemesAsPrivileged([
   },
 ]);
 
-function getWindowStatePath(): string {
-  return path.join(app.getPath('userData'), 'window-state.json');
-}
-
 function isPositionVisible(pos: WindowPosition): boolean {
   const displays = screen.getAllDisplays();
   const minVisible = 64;
+  const orbRegionTop = pos.y + WINDOW_HEIGHT - 200;
+  const orbRegionBottom = pos.y + WINDOW_HEIGHT;
   return displays.some((display) => {
     const wa = display.workArea;
     const overlapX = Math.min(pos.x + WINDOW_WIDTH, wa.x + wa.width) - Math.max(pos.x, wa.x);
-    const overlapY = Math.min(pos.y + WINDOW_HEIGHT, wa.y + wa.height) - Math.max(pos.y, wa.y);
+    const overlapY = Math.min(orbRegionBottom, wa.y + wa.height) - Math.max(orbRegionTop, wa.y);
     return overlapX >= minVisible && overlapY >= minVisible;
   });
 }
 
-function getDefaultPosition(): WindowPosition {
-  const { workArea } = screen.getPrimaryDisplay();
+function getBottomCenterPosition(display = screen.getPrimaryDisplay()): WindowPosition {
+  const { workArea } = display;
   return {
-    x: workArea.x + workArea.width - WINDOW_WIDTH - DEFAULT_MARGIN_X,
-    y: workArea.y + workArea.height - WINDOW_HEIGHT - DEFAULT_MARGIN_Y,
+    x: Math.round(workArea.x + (workArea.width - WINDOW_WIDTH) / 2),
+    y: Math.round(workArea.y + workArea.height - WINDOW_HEIGHT - DEFAULT_BOTTOM_OFFSET_Y),
   };
 }
 
-function loadWindowPosition(): WindowPosition {
-  try {
-    const statePath = getWindowStatePath();
-    if (fs.existsSync(statePath)) {
-      const parsed = JSON.parse(fs.readFileSync(statePath, 'utf-8')) as Partial<WindowPosition>;
-      if (typeof parsed.x === 'number' && typeof parsed.y === 'number') {
-        const candidate = { x: Math.round(parsed.x), y: Math.round(parsed.y) };
-        if (isPositionVisible(candidate)) {
-          return candidate;
-        }
-      }
-    }
-  } catch (err) {
-    console.error('[cortana] Erro ao ler posição salva:', err);
-  }
-  return getDefaultPosition();
-}
+function syncWindowPositionForDisplayChange(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const bounds = mainWindow.getBounds();
+  const anchorPoint = {
+    x: bounds.x + Math.round(WINDOW_WIDTH / 2),
+    y: bounds.y + WINDOW_HEIGHT - 60,
+  };
+  const targetDisplay = screen.getDisplayNearestPoint(anchorPoint);
 
-function saveWindowPosition(pos: WindowPosition): void {
-  try {
-    const statePath = getWindowStatePath();
-    fs.mkdirSync(path.dirname(statePath), { recursive: true });
-    fs.writeFileSync(statePath, JSON.stringify(pos, null, 2), 'utf-8');
-  } catch (err) {
-    console.error('[cortana] Erro ao salvar posição da janela:', err);
+  if (!hasCustomSessionPosition || !isPositionVisible({ x: bounds.x, y: bounds.y })) {
+    const nextPos = getBottomCenterPosition(targetDisplay);
+    hasCustomSessionPosition = false;
+    mainWindow.setPosition(nextPos.x, nextPos.y, false);
   }
+  if (diagramWindow && !diagramWindow.isDestroyed() && diagramWindow.isVisible()) {
+    positionDiagramBesideOrb();
+  }
+  refreshOverlayDisplay(mainWindow);
 }
 
 const PROTOCOL_MIME_TYPES: Record<string, string> = {
@@ -208,6 +236,78 @@ const PROTOCOL_MIME_TYPES: Record<string, string> = {
   '.woff2': 'font/woff2',
 };
 
+let tray: Tray | null = null;
+
+function refreshSystemTray(): void {
+  if (!tray || tray.isDestroyed()) return;
+  const assistantName = getSettings().assistantName || 'Cortana';
+  tray.setToolTip(`${assistantName} — Assistente de Voz`);
+  const menu = Menu.buildFromTemplate([
+    {
+      label: `Ativar / Pausar voz (${assistantName})`,
+      accelerator: 'Ctrl+Alt+Space',
+      click: () => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        if (!mainWindow.isVisible()) {
+          mainWindow.showInactive();
+        }
+        mainWindow.webContents.send('cortana:toggle-conversation');
+      },
+    },
+    {
+      label: 'Mostrar / Ocultar esfera',
+      accelerator: 'Ctrl+Alt+H',
+      click: () => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        if (mainWindow.isVisible()) {
+          mainWindow.hide();
+          if (diagramWindow && !diagramWindow.isDestroyed() && diagramWindow.isVisible()) {
+            diagramWindow.hide();
+          }
+        } else {
+          mainWindow.showInactive();
+        }
+      },
+    },
+    {
+      label: 'Abrir Painel',
+      click: () => {
+        openPanelWindow();
+      },
+    },
+    { type: 'separator' },
+    {
+      label: `Sair de ${assistantName}`,
+      click: () => {
+        appIsQuitting = true;
+        app.quit();
+      },
+    },
+  ]);
+  tray.setContextMenu(menu);
+}
+
+function createSystemTray(): void {
+  if (tray && !tray.isDestroyed()) return;
+  const iconPath = getAppIconPath();
+  const icon = iconPath
+    ? nativeImage.createFromPath(iconPath)
+    : nativeImage.createEmpty();
+  tray = new Tray(icon);
+  tray.on('click', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (!mainWindow.isVisible()) {
+      mainWindow.showInactive();
+    } else {
+      mainWindow.focus();
+    }
+  });
+  tray.on('double-click', () => {
+    openPanelWindow();
+  });
+  refreshSystemTray();
+}
+
 function getAppIconPath(): string | undefined {
   const candidates = [
     path.resolve(__dirname, '..', 'build', 'icon.ico'),
@@ -216,12 +316,34 @@ function getAppIconPath(): string | undefined {
   return candidates.find((p) => p && fs.existsSync(p));
 }
 
+const APP_CSP =
+  "default-src 'self' app:; script-src 'self' app:; style-src 'self' app: 'unsafe-inline'; img-src 'self' app: data: blob:; media-src 'self' app: data: blob:; worker-src 'self' app: blob:; connect-src 'self' app: https://generativelanguage.googleapis.com wss://generativelanguage.googleapis.com; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
+function isPathInsideDir(baseDir: string, targetPath: string): boolean {
+  const rel = path.relative(baseDir, targetPath);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function hardenWindowWebContents(win: BrowserWindow): void {
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (event, url) => {
+    if (!url.startsWith('app://cortana/')) {
+      event.preventDefault();
+    }
+  });
+}
+
 function registerAppProtocol(): void {
   const distDir = path.resolve(__dirname, '..', 'dist');
 
   protocol.handle('app', (request) => {
     const requestUrl = new URL(request.url);
-    let relativePath = decodeURIComponent(requestUrl.pathname);
+    let relativePath: string;
+    try {
+      relativePath = decodeURIComponent(requestUrl.pathname);
+    } catch {
+      return new Response('Bad Request', { status: 400 });
+    }
     if (relativePath === '/' || relativePath === '') {
       relativePath = '/index.html';
     }
@@ -229,7 +351,7 @@ function registerAppProtocol(): void {
     const normalized = path.normalize(relativePath).replace(/^(\.\.[/\\])+/, '');
     const targetPath = path.resolve(distDir, `.${path.sep}${normalized}`);
 
-    if (!targetPath.startsWith(distDir)) {
+    if (!isPathInsideDir(distDir, targetPath)) {
       return new Response('Forbidden', { status: 403 });
     }
 
@@ -240,9 +362,13 @@ function registerAppProtocol(): void {
     const ext = path.extname(targetPath).toLowerCase();
     const contentType = PROTOCOL_MIME_TYPES[ext] ?? 'application/octet-stream';
     const data = fs.readFileSync(targetPath);
+    const headers: Record<string, string> = { 'Content-Type': contentType };
+    if (ext === '.html') {
+      headers['Content-Security-Policy'] = APP_CSP;
+    }
     return new Response(data, {
       status: 200,
-      headers: { 'Content-Type': contentType },
+      headers,
     });
   });
 }
@@ -315,6 +441,18 @@ function dispatchRoutineExecution(routine: RoutineItem, trigger: 'scheduled' | '
   }
 }
 
+const VISUAL_ACTING_TOOLS = new Set([
+  'operar_programa',
+  'chrome_cortana',
+  'chrome_abrir',
+  'chrome_ler',
+  'chrome_clicar',
+  'chrome_escrever',
+  'chrome_tecla',
+  'chrome_rolar',
+  'chrome_voltar',
+]);
+
 async function runTrackedTool(
   toolName: string,
   summary: string,
@@ -329,10 +467,19 @@ async function runTrackedTool(
   broadcastToWindows('cortana:actions-updated', created.list);
   setLiveCurrentAction({ summary, status: 'running' });
 
+  const isVisualActingTool = VISUAL_ACTING_TOOLS.has(toolName);
+  const usePrimary = toolName === 'operar_programa';
+  if (isVisualActingTool) {
+    setOverlayActing(true, summary, usePrimary, mainWindow);
+  }
+
   const updateStep = (stepText: string) => {
     const list = updateAction(created.item.id, { detail: stepText });
     broadcastToWindows('cortana:actions-updated', list);
     setLiveCurrentAction({ summary: stepText, status: 'running' });
+    if (isVisualActingTool) {
+      setOverlayActing(true, stepText, usePrimary, mainWindow);
+    }
   };
 
   try {
@@ -390,11 +537,17 @@ async function runTrackedTool(
       aborted: isEmergency,
       erro: detail,
     };
+  } finally {
+    if (isVisualActingTool) {
+      setOverlayActing(false);
+    }
   }
 }
 
 function createWindow(): BrowserWindow {
-  const initialPos = loadWindowPosition();
+  hasCustomSessionPosition = false;
+  const initialPos = getBottomCenterPosition(screen.getPrimaryDisplay());
+  const initialSettings = getSettings();
   rendererLoaded = false;
 
   const win = new BrowserWindow({
@@ -406,6 +559,11 @@ function createWindow(): BrowserWindow {
     transparent: true,
     backgroundColor: '#00000000',
     hasShadow: false,
+    thickFrame: false,
+    roundedCorners: false,
+    autoHideMenuBar: true,
+    title: initialSettings.assistantName,
+    icon: getAppIconPath(),
     resizable: false,
     maximizable: false,
     minimizable: false,
@@ -421,9 +579,27 @@ function createWindow(): BrowserWindow {
     },
   });
 
+  win.removeMenu();
+  win.setMenuBarVisibility(false);
   win.setAlwaysOnTop(true, 'floating');
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   win.setIgnoreMouseEvents(true, { forward: true });
+  hardenWindowWebContents(win);
+  void stripWindowCaptionAndFrame(win.getNativeWindowHandle()).catch(() => {});
+
+  win.once('ready-to-show', () => {
+    if (!win.isDestroyed()) {
+      void stripWindowCaptionAndFrame(win.getNativeWindowHandle()).catch(() => {});
+    }
+  });
+
+  const keepFrameless = () => {
+    if (!win.isDestroyed() && win.isMenuBarVisible()) {
+      win.setMenuBarVisibility(false);
+    }
+  };
+  win.on('blur', keepFrameless);
+  win.on('focus', keepFrameless);
 
   win.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
     console.error(`[cortana] did-fail-load (${errorCode}): ${errorDescription} -> ${validatedURL}`);
@@ -441,6 +617,9 @@ function createWindow(): BrowserWindow {
     }
     if (panelWindow && !panelWindow.isDestroyed()) {
       panelWindow.close();
+    }
+    if (onboardingWindow && !onboardingWindow.isDestroyed()) {
+      onboardingWindow.close();
     }
     app.quit();
   });
@@ -464,7 +643,7 @@ function positionDiagramBesideOrb(): void {
   }
   x = Math.max(wa.x + 8, Math.min(x, wa.x + wa.width - DIAGRAM_WIDTH - 8));
 
-  let y = orbBounds.y + Math.round((WINDOW_HEIGHT - DIAGRAM_HEIGHT) / 2) - 20;
+  let y = orbBounds.y + WINDOW_HEIGHT - DIAGRAM_HEIGHT - 8;
   y = Math.max(wa.y + 8, Math.min(y, wa.y + wa.height - DIAGRAM_HEIGHT - 8));
 
   diagramWindow.setBounds({
@@ -488,6 +667,11 @@ function ensureDiagramWindow(): BrowserWindow {
     transparent: true,
     backgroundColor: '#00000000',
     hasShadow: false,
+    thickFrame: false,
+    roundedCorners: false,
+    autoHideMenuBar: true,
+    focusable: false,
+    icon: getAppIconPath(),
     resizable: false,
     maximizable: false,
     minimizable: false,
@@ -503,8 +687,12 @@ function ensureDiagramWindow(): BrowserWindow {
     },
   });
 
+  win.removeMenu();
+  win.setMenuBarVisibility(false);
   win.setAlwaysOnTop(true, 'floating');
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  hardenWindowWebContents(win);
+  void stripWindowCaptionAndFrame(win.getNativeWindowHandle()).catch(() => {});
 
   win.webContents.on('did-finish-load', () => {
     diagramLoaded = true;
@@ -526,10 +714,82 @@ function ensureDiagramWindow(): BrowserWindow {
   return win;
 }
 
-export function openPanelWindow(showInactive = false): BrowserWindow {
+export function openOnboardingWindow(): BrowserWindow {
+  if (onboardingWindow && !onboardingWindow.isDestroyed()) {
+    if (onboardingWindow.isMinimized()) {
+      onboardingWindow.restore();
+    }
+    onboardingWindow.show();
+    onboardingWindow.focus();
+    return onboardingWindow;
+  }
+
+  onboardingCompletedViaSubmit = false;
+
+  const win = new BrowserWindow({
+    width: 520,
+    height: 610,
+    center: true,
+    frame: true,
+    transparent: false,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    alwaysOnTop: true,
+    title: 'Bem-vindo — Configurar Assistente de IA',
+    icon: getAppIconPath(),
+    autoHideMenuBar: true,
+    backgroundColor: '#090d16',
+    show: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  win.removeMenu();
+  win.setMenuBarVisibility(false);
+  hardenWindowWebContents(win);
+
+  win.on('closed', () => {
+    onboardingWindow = null;
+    if (!onboardingCompletedViaSubmit && !appIsQuitting && !isAutomatedTest) {
+      const current = getSettings();
+      const saved = updateSettings({
+        assistantName: current.assistantName || 'Cortana',
+        onboardingCompleted: true,
+      });
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.setTitle(saved.assistantName);
+      }
+      if (panelWindow && !panelWindow.isDestroyed()) {
+        panelWindow.setTitle(`${saved.assistantName} — Painel`);
+      }
+      broadcastToWindows('cortana:settings-updated', saved);
+      if (mainWindow && !mainWindow.isDestroyed() && !startupGreetingDispatched) {
+        startupGreetingDispatched = true;
+        mainWindow.webContents.send('cortana:activate-with-greeting', getBrasiliaClock());
+      }
+    }
+  });
+
+  onboardingWindow = win;
+  void win.loadURL('app://cortana/index.html#onboarding');
+  return win;
+}
+
+export function openPanelWindow(showInactive = false, initialTab?: string): BrowserWindow {
+  const currentSettings = getSettings();
   if (panelWindow && !panelWindow.isDestroyed()) {
+    panelWindow.setTitle(`${currentSettings.assistantName} — Painel`);
     if (panelWindow.isMinimized()) {
       panelWindow.restore();
+    }
+    if (initialTab) {
+      panelWindow.webContents.send('cortana:panel-set-tab', initialTab);
     }
     if (showInactive) {
       panelWindow.showInactive();
@@ -548,7 +808,7 @@ export function openPanelWindow(showInactive = false): BrowserWindow {
     frame: true,
     transparent: false,
     resizable: true,
-    title: 'Cortana — Painel',
+    title: `${currentSettings.assistantName} — Painel`,
     icon: getAppIconPath(),
     autoHideMenuBar: true,
     backgroundColor: '#090d16',
@@ -567,26 +827,38 @@ export function openPanelWindow(showInactive = false): BrowserWindow {
     });
   }
 
+  win.removeMenu();
+  win.setMenuBarVisibility(false);
   win.on('closed', () => {
     panelWindow = null;
   });
+  hardenWindowWebContents(win);
 
   panelWindow = win;
-  void win.loadURL('app://cortana/index.html#panel');
+  const targetUrl = initialTab
+    ? `app://cortana/index.html#panel?tab=${encodeURIComponent(initialTab)}`
+    : 'app://cortana/index.html#panel';
+  void win.loadURL(targetUrl);
   return win;
 }
 
 function registerShortcuts(): void {
-  const registeredToggle = globalShortcut.register('Control+Alt+J', () => {
+  const handleToggleVoice = () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     if (!mainWindow.isVisible()) {
       mainWindow.showInactive();
     }
     mainWindow.webContents.send('cortana:toggle-conversation');
-  });
+  };
 
+  const registeredToggle = globalShortcut.register('Control+Alt+J', handleToggleVoice);
   if (!registeredToggle) {
     console.warn('[cortana] Não foi possível registrar o atalho global Ctrl+Alt+J.');
+  }
+
+  const registeredSpace = globalShortcut.register('Control+Alt+Space', handleToggleVoice);
+  if (!registeredSpace) {
+    console.warn('[cortana] Não foi possível registrar o atalho global Ctrl+Alt+Space.');
   }
 
   const registeredVision = globalShortcut.register('Control+Alt+V', () => {
@@ -619,6 +891,7 @@ function registerShortcuts(): void {
 
   const registeredEmergency = globalShortcut.register('Control+Alt+P', () => {
     triggerEmergencyStop();
+    setOverlayActing(false);
     const { list } = addAction({
       tool: 'freio_emergencia',
       summary: 'Parada imediata acionada (Ctrl+Alt+P)',
@@ -637,32 +910,42 @@ function registerShortcuts(): void {
 }
 
 function registerIpcHandlers(): void {
-  ipcMain.handle('cortana:create-token', async () => createEphemeralToken());
+  ipcMain.handle('cortana:create-token', async (_event, preferredKeyId?: string) =>
+    createEphemeralToken(
+      typeof preferredKeyId === 'string' && preferredKeyId.trim()
+        ? preferredKeyId.trim()
+        : undefined,
+    ),
+  );
 
   ipcMain.handle('cortana:capture-screen', async () => {
     try {
+      const targetDisplay =
+        mainWindow && !mainWindow.isDestroyed()
+          ? screen.getDisplayNearestPoint(mainWindow.getBounds())
+          : screen.getPrimaryDisplay();
+      const scale = targetDisplay.scaleFactor || 1;
+      const physW = Math.max(1, Math.round(targetDisplay.size.width * scale));
+      const physH = Math.max(1, Math.round(targetDisplay.size.height * scale));
+      const ratio = Math.min(1, 1440 / physW, 900 / physH);
+      const thumbW = Math.max(1, Math.round(physW * ratio));
+      const thumbH = Math.max(1, Math.round(physH * ratio));
+
       const sources = await desktopCapturer.getSources({
         types: ['screen'],
-        thumbnailSize: { width: 1280, height: 720 },
+        thumbnailSize: { width: thumbW, height: thumbH },
       });
 
       if (!sources || sources.length === 0) {
-        return { ok: false as const };
+        return { ok: false as const, erro: 'Nenhuma fonte de tela disponível.' };
       }
 
-      let chosen = sources[0];
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        const bounds = mainWindow.getBounds();
-        const display = screen.getDisplayNearestPoint({ x: bounds.x, y: bounds.y });
-        const matched = sources.find((s) => s.display_id === String(display.id));
-        if (matched) {
-          chosen = matched;
-        }
-      }
+      const chosen =
+        sources.find((s) => s.display_id === String(targetDisplay.id)) ?? sources[0];
 
-      const jpegBuffer = chosen.thumbnail.toJPEG(72);
+      const jpegBuffer = chosen.thumbnail.toJPEG(75);
       if (!jpegBuffer || jpegBuffer.length === 0) {
-        return { ok: false as const };
+        return { ok: false as const, erro: 'Falha ao codificar captura da tela.' };
       }
 
       return {
@@ -672,9 +955,20 @@ function registerIpcHandlers(): void {
       };
     } catch (err) {
       console.error('[cortana] Erro ao capturar tela:', err);
-      return { ok: false as const };
+      return {
+        ok: false as const,
+        erro: err instanceof Error ? err.message : String(err),
+      };
     }
   });
+
+  ipcMain.handle('cortana:get-brasilia-time', () => getBrasiliaClock());
+
+  ipcMain.handle(
+    'cortana:search-memory',
+    (_event, payload?: { query?: string; limit?: number }) =>
+      searchPermanentMemory(payload?.query, payload?.limit),
+  );
 
   ipcMain.handle('cortana:get-memories', () => getMemories());
 
@@ -835,9 +1129,44 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('cortana:update-settings', (_event, patch: Partial<CortanaSettings>) => {
     const updated = updateSettings(patch);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setTitle(updated.assistantName);
+    }
+    if (panelWindow && !panelWindow.isDestroyed()) {
+      panelWindow.setTitle(`${updated.assistantName} — Painel`);
+    }
+    refreshSystemTray();
     broadcastToWindows('cortana:settings-updated', updated);
     return updated;
   });
+
+  ipcMain.handle(
+    'cortana:complete-onboarding',
+    (_event, payload: { assistantName?: string; userName?: string; voiceName?: string }) => {
+      onboardingCompletedViaSubmit = true;
+      const updated = updateSettings({
+        assistantName: payload?.assistantName ?? 'Cortana',
+        userName: payload?.userName ?? '',
+        voiceName: payload?.voiceName ?? 'Aoede',
+        onboardingCompleted: true,
+      });
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.setTitle(updated.assistantName);
+      }
+      if (panelWindow && !panelWindow.isDestroyed()) {
+        panelWindow.setTitle(`${updated.assistantName} — Painel`);
+      }
+      broadcastToWindows('cortana:settings-updated', updated);
+      if (onboardingWindow && !onboardingWindow.isDestroyed()) {
+        onboardingWindow.close();
+      }
+      if (!isAutomatedTest && mainWindow && !mainWindow.isDestroyed()) {
+        startupGreetingDispatched = true;
+        mainWindow.webContents.send('cortana:activate-with-greeting', getBrasiliaClock());
+      }
+      return updated;
+    },
+  );
 
   // Claude Code em segundo plano
   ipcMain.handle(
@@ -960,10 +1289,36 @@ function registerIpcHandlers(): void {
     return list;
   });
 
+  ipcMain.handle('cortana:set-preferred-api-key', (_event, id: string) => {
+    const list = setPreferredApiKey(String(id ?? ''));
+    broadcastToWindows('cortana:api-keys-updated', list);
+    return list;
+  });
+
+  ipcMain.handle(
+    'cortana:set-key-daily-limit',
+    (_event, payload: { keyId: string; limit: number | null }) => {
+      return setKeyDailyLimit(String(payload?.keyId ?? ''), payload?.limit ?? null);
+    },
+  );
+
+  ipcMain.handle('cortana:reset-key-usage', (_event, keyId?: string) => {
+    return resetKeyUsageStats(typeof keyId === 'string' && keyId.trim() ? keyId.trim() : undefined);
+  });
+
+  onKeyPoolChanged((list) => {
+    broadcastToWindows('cortana:api-keys-updated', list);
+  });
+
   ipcMain.handle(
     'cortana:report-key-quota',
-    (_event, payload: { keyId: string; reason: string }) => {
-      markKeyCooldown(String(payload?.keyId ?? ''), String(payload?.reason ?? 'Cota excedida'));
+    (_event, payload: { keyId: string; reason: string; kind?: CooldownKind }) => {
+      const kind: CooldownKind = payload?.kind === 'auth' ? 'auth' : 'quota';
+      markKeyCooldown(
+        String(payload?.keyId ?? ''),
+        String(payload?.reason ?? (kind === 'auth' ? 'Chave recusada' : 'Cota excedida')),
+        kind,
+      );
       broadcastToWindows('cortana:api-keys-updated', listMaskedKeys());
     },
   );
@@ -1021,7 +1376,9 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('cortana:abrir-programa', async (_event, programa: string) => {
-    return runTrackedTool('abrir_programa', `Abrindo ${programa}`, () => abrirPrograma(programa));
+    return runTrackedTool('abrir_programa', `Buscando "${programa}"...`, (updateStep) =>
+      abrirPrograma(programa, updateStep),
+    );
   });
 
   ipcMain.handle(
@@ -1036,8 +1393,33 @@ function registerIpcHandlers(): void {
     },
   );
 
+  ipcMain.handle('cortana:analisar-tela', async (_event, pergunta?: string) => {
+    return runTrackedTool('ver_tela', 'Analisando a tela atual', () =>
+      analisarTela(typeof pergunta === 'string' ? pergunta : undefined, mainWindow),
+    );
+  });
+
+  ipcMain.handle(
+    'cortana:controlar-janela',
+    async (_event, payload: { janela: string; acao: WindowControlAction }) => {
+      const janela = String(payload?.janela ?? '').trim();
+      const acao: WindowControlAction =
+        payload?.acao === 'minimizar' ||
+        payload?.acao === 'maximizar' ||
+        payload?.acao === 'restaurar' ||
+        payload?.acao === 'focar'
+          ? payload.acao
+          : 'focar';
+      return runTrackedTool('controlar_janela', `${acao} janela ${janela}`, () =>
+        controlWindowByName(janela, acao),
+      );
+    },
+  );
+
   ipcMain.handle('cortana:abrir-pasta', async (_event, pasta: string) => {
-    return runTrackedTool('abrir_pasta', `Abrindo pasta ${pasta}`, () => abrirPasta(pasta));
+    return runTrackedTool('abrir_pasta', `Buscando pasta "${pasta}"...`, (updateStep) =>
+      abrirPasta(pasta, updateStep),
+    );
   });
 
   ipcMain.handle(
@@ -1054,6 +1436,48 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('cortana:abrir-solucao', async (_event, alvo: string) => {
     return runTrackedTool('abrir_solucao', `Abrindo solução ${alvo}`, () => abrirSolucao(alvo));
+  });
+
+  ipcMain.handle('cortana:controlar-midia', async (_event, acao: MediaControlAction) => {
+    const safeAction: MediaControlAction =
+      acao === 'proxima' || acao === 'anterior' || acao === 'parar' ? acao : 'play_pause';
+    return runTrackedTool('controlar_midia', `Mídia: ${safeAction}`, () =>
+      controlarMidia(safeAction),
+    );
+  });
+
+  ipcMain.handle(
+    'cortana:ajustar-volume',
+    async (_event, payload: { acao: VolumeControlAction; passos?: number }) => {
+      const safeAction: VolumeControlAction =
+        payload?.acao === 'aumentar' || payload?.acao === 'diminuir' ? payload.acao : 'mutar';
+      return runTrackedTool('ajustar_volume', `Volume: ${safeAction}`, () =>
+        ajustarVolume(safeAction, payload?.passos),
+      );
+    },
+  );
+
+  ipcMain.handle('cortana:ler-clipboard', async () => {
+    return runTrackedTool('ler_clipboard', 'Lendo área de transferência', async () =>
+      lerClipboard(),
+    );
+  });
+
+  ipcMain.handle('cortana:copiar-clipboard', async (_event, texto: string) => {
+    return runTrackedTool('copiar_clipboard', 'Copiando para área de transferência', async () =>
+      copiarParaClipboard(texto),
+    );
+  });
+
+  ipcMain.handle('cortana:minimizar-tudo', async () => {
+    return runTrackedTool('minimizar_tudo', 'Mostrando área de trabalho', () => minimizarTudo());
+  });
+
+  ipcMain.handle('cortana:pesquisar-web', async (_event, consulta: string) => {
+    const cleaned = String(consulta ?? '');
+    return runTrackedTool('pesquisar_web', `Pesquisando na web: ${cleaned.slice(0, 48)}`, () =>
+      pesquisarWeb(cleaned),
+    );
   });
 
   ipcMain.handle(
@@ -1109,8 +1533,17 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.on('cortana:open-panel', () => {
-    openPanelWindow(false);
+  ipcMain.on(
+    'cortana:set-vision-state',
+    (_event, payload: boolean | { enabled: boolean; fullScreen?: boolean }) => {
+      const enabled = typeof payload === 'boolean' ? payload : Boolean(payload?.enabled);
+      const fullScreen = typeof payload === 'object' && payload ? Boolean(payload.fullScreen) : false;
+      setOverlayWatching(enabled, mainWindow, fullScreen);
+    },
+  );
+
+  ipcMain.on('cortana:open-panel', (_event, tab?: unknown) => {
+    openPanelWindow(false, typeof tab === 'string' ? tab : undefined);
   });
 
   ipcMain.on('cortana:set-ignore-mouse-events', (event, ignore: boolean) => {
@@ -1135,12 +1568,7 @@ function registerIpcHandlers(): void {
     if (!win || win.isDestroyed() || !dragOrigin) return;
     const nextX = Math.round(dragOrigin.x + payload.dx);
     const nextY = Math.round(dragOrigin.y + payload.dy);
-    win.setBounds({
-      x: nextX,
-      y: nextY,
-      width: WINDOW_WIDTH,
-      height: WINDOW_HEIGHT,
-    });
+    win.setPosition(nextX, nextY, false);
     if (diagramWindow && !diagramWindow.isDestroyed() && diagramWindow.isVisible()) {
       positionDiagramBesideOrb();
     }
@@ -1150,21 +1578,37 @@ function registerIpcHandlers(): void {
     const win = BrowserWindow.fromWebContents(event.sender);
     dragOrigin = null;
     if (!win || win.isDestroyed()) return;
-    const bounds = win.getBounds();
-    saveWindowPosition({ x: bounds.x, y: bounds.y });
+    hasCustomSessionPosition = true;
+    refreshOverlayDisplay(mainWindow);
   });
 
   ipcMain.on('cortana:quit', () => {
     app.quit();
   });
 
-  ipcMain.on('cortana:renderer-ready', () => {
+  ipcMain.on('cortana:renderer-ready', (event) => {
+    const isMainSender =
+      mainWindow && !mainWindow.isDestroyed() && event.sender.id === mainWindow.webContents.id;
+    if (!isMainSender) {
+      return;
+    }
+
     rendererLoaded = true;
     console.log(`[cortana] ready pid=${process.pid}`);
     while (pendingRoutineQueue.length > 0 && mainWindow && !mainWindow.isDestroyed()) {
       const next = pendingRoutineQueue.shift();
       if (next) {
         mainWindow.webContents.send('cortana:run-routine', next);
+      }
+    }
+
+    if (!isAutomatedTest && mainWindow && !mainWindow.isDestroyed()) {
+      const currentSettings = getSettings();
+      if (!currentSettings.onboardingCompleted) {
+        openOnboardingWindow();
+      } else if (!startupGreetingDispatched) {
+        startupGreetingDispatched = true;
+        mainWindow.webContents.send('cortana:activate-with-greeting', getBrasiliaClock());
       }
     }
   });
@@ -1224,10 +1668,10 @@ async function runRoutineAndPanelVerification(): Promise<void> {
   `);
   report.painel = panelCheck;
 
-  // Cria rotina agendada para daqui a 1 minuto (proximo minuto do relogio local)
+  // Cria rotina agendada para daqui a 1 minuto (proximo minuto do horario oficial de Brasilia)
   const target = new Date(Date.now() + 60_000);
-  const targetTime = `${String(target.getHours()).padStart(2, '0')}:${String(target.getMinutes()).padStart(2, '0')}`;
-  const targetDate = `${target.getFullYear()}-${String(target.getMonth() + 1).padStart(2, '0')}-${String(target.getDate()).padStart(2, '0')}`;
+  const targetTime = formatLocalTime(target);
+  const targetDate = formatLocalDate(target);
 
   const created = createRoutine({
     title: 'Bom dia (teste 1 min)',
@@ -1283,6 +1727,11 @@ async function runRoutineAndPanelVerification(): Promise<void> {
   app.quit();
 }
 
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.alriontech.cortana');
+}
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+
 const isAutomatedTest =
   process.env.CORTANA_SELF_TEST === '1' || process.env.CORTANA_VERIFY_ROUTINES === '1';
 
@@ -1293,18 +1742,28 @@ if (!hasSingleInstanceLock) {
 } else {
   if (!isAutomatedTest) {
     app.on('second-instance', () => {
+      if (!getSettings().onboardingCompleted) {
+        openOnboardingWindow();
+        return;
+      }
       if (mainWindow && !mainWindow.isDestroyed()) {
         if (!mainWindow.isVisible()) {
           mainWindow.showInactive();
         }
         mainWindow.focus();
+        mainWindow.webContents.send('cortana:activate-with-greeting', getBrasiliaClock());
       }
     });
   }
 
   app.whenReady().then(async () => {
+    Menu.setApplicationMenu(null);
     ensureDefaultSkillsAndNotes();
     ensureProjectsDir();
+    listMaskedKeys();
+    setTimeout(() => {
+      warmSystemCaches();
+    }, 1200);
 
     if (process.env.CORTANA_SELF_TEST === '1') {
       await runCortanaSelfTest();
@@ -1316,7 +1775,12 @@ if (!hasSingleInstanceLock) {
     setupMediaPermissions();
     registerIpcHandlers();
     mainWindow = createWindow();
+    createSystemTray();
     registerShortcuts();
+
+    screen.on('display-metrics-changed', () => syncWindowPositionForDisplayChange());
+    screen.on('display-added', () => syncWindowPositionForDisplayChange());
+    screen.on('display-removed', () => syncWindowPositionForDisplayChange());
 
     stopScheduler = startRoutineScheduler((routine, updatedList) => {
       broadcastToWindows('cortana:routines-updated', updatedList);
@@ -1329,7 +1793,16 @@ if (!hasSingleInstanceLock) {
   });
 }
 
+app.on('before-quit', () => {
+  appIsQuitting = true;
+});
+
 app.on('will-quit', () => {
+  if (tray && !tray.isDestroyed()) {
+    tray.destroy();
+    tray = null;
+  }
+  disposeOverlayService();
   stopActiveClaudeCode();
   closeAllProjectServers();
   if (stopScheduler) {

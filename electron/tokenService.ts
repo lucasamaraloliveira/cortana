@@ -3,7 +3,10 @@ import {
   getAllConfiguredKeys,
   getAvailableKeys,
   getPrimaryApiKeyForBackend,
+  listMaskedKeys,
   markKeyCooldown,
+  recordKeyUsage,
+  setCurrentActiveKeyId,
 } from './keyPoolService';
 
 export type TokenErrorCode =
@@ -70,14 +73,14 @@ function classifyTokenError(err: unknown): { code: TokenErrorCode; message: stri
     return {
       code: 'AUTH_REJECTED',
       message:
-        'A chave do Gemini foi recusada. Verifique se a GEMINI_API_KEY é válida e tem acesso à Live API.',
+        'A chave do Gemini foi recusada. Verifique se a chave é válida e tem acesso à Live API.',
     };
   }
 
   if (status === 404 || lower.includes('not_found')) {
     return {
       code: 'MODEL_UNAVAILABLE',
-      message: 'O modelo gemini-4-live não está disponível para esta chave no momento.',
+      message: 'O modelo Live não está disponível para esta chave no momento.',
     };
   }
 
@@ -101,7 +104,7 @@ function classifyTokenError(err: unknown): { code: TokenErrorCode; message: stri
   };
 }
 
-export async function createEphemeralToken(): Promise<TokenResult> {
+export async function createEphemeralToken(preferredKeyId?: string): Promise<TokenResult> {
   const allConfigured = getAllConfiguredKeys();
   if (allConfigured.length === 0) {
     return {
@@ -114,6 +117,22 @@ export async function createEphemeralToken(): Promise<TokenResult> {
 
   const available = getAvailableKeys();
   if (available.length === 0) {
+    const summaries = listMaskedKeys();
+    const onlyAuthFailures =
+      summaries.length > 0 &&
+      summaries.every((item) => item.status === 'cooldown' && item.cooldownKind === 'auth');
+
+    if (onlyAuthFailures) {
+      return {
+        ok: false,
+        code: 'AUTH_REJECTED',
+        allKeysExhausted: false,
+        message:
+          summaries[0]?.reason ||
+          'A chave do Gemini foi recusada. Verifique se a chave é válida e tem acesso à Live API.',
+      };
+    }
+
     return {
       ok: false,
       code: 'QUOTA_EXCEEDED',
@@ -123,13 +142,27 @@ export async function createEphemeralToken(): Promise<TokenResult> {
     };
   }
 
+  let candidates = available;
+  if (preferredKeyId) {
+    const matched = available.find((item) => item.id === preferredKeyId);
+    if (matched) {
+      candidates = [matched];
+    } else {
+      return {
+        ok: false,
+        code: 'QUOTA_EXCEEDED',
+        message: 'A chave solicitada está temporariamente em pausa.',
+      };
+    }
+  }
+
   const apiVersion: 'v1alpha' = 'v1alpha';
   let lastError: { code: TokenErrorCode; message: string } = {
     code: 'UNKNOWN',
     message: 'Não foi possível autenticar com o Gemini agora.',
   };
 
-  for (const candidate of available) {
+  for (const candidate of candidates) {
     try {
       const client = new GoogleGenAI({
         apiKey: candidate.key,
@@ -139,7 +172,7 @@ export async function createEphemeralToken(): Promise<TokenResult> {
       // Nao envia expireTime nem newSessionExpireTime: usa o padrao do Google
       const authToken = await client.authTokens.create({
         config: {
-          uses: 1,
+          uses: 3,
         },
       });
 
@@ -148,6 +181,8 @@ export async function createEphemeralToken(): Promise<TokenResult> {
         continue;
       }
 
+      recordKeyUsage(candidate.id, 'live_session');
+      setCurrentActiveKeyId(candidate.id);
       return {
         ok: true,
         token: authToken.name,
@@ -160,8 +195,13 @@ export async function createEphemeralToken(): Promise<TokenResult> {
       console.error(`[cortana] Falha ao gerar token efêmero (${candidate.masked}):`, err);
       lastError = classifyTokenError(err);
 
-      if (lastError.code === 'QUOTA_EXCEEDED' || lastError.code === 'AUTH_REJECTED') {
-        markKeyCooldown(candidate.id, lastError.message);
+      if (lastError.code === 'QUOTA_EXCEEDED') {
+        markKeyCooldown(candidate.id, lastError.message, 'quota');
+        continue;
+      }
+
+      if (lastError.code === 'AUTH_REJECTED') {
+        markKeyCooldown(candidate.id, lastError.message, 'auth');
         continue;
       }
 

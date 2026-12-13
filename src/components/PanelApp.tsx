@@ -1,4 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
+import { formatBrasiliaDateTime } from '../lib/brasiliaTime';
+import { VOICE_OPTIONS } from '../lib/voices';
 import type {
   ActionLogItem,
   ActionStatus,
@@ -44,17 +46,6 @@ const ACTION_BADGE: Record<ActionStatus, { label: string; classes: string }> = {
   },
 };
 
-const VOICE_OPTIONS = [
-  { value: 'Aoede', label: 'Aoede (suave e natural)' },
-  { value: 'Kore', label: 'Kore (clara e firme)' },
-  { value: 'Leda', label: 'Leda (expressiva)' },
-  { value: 'Zephyr', label: 'Zephyr (leve e rápida)' },
-  { value: 'Puck', label: 'Puck (descontraída)' },
-  { value: 'Charon', label: 'Charon (grave e calma)' },
-  { value: 'Fenrir', label: 'Fenrir (marcante)' },
-  { value: 'Orus', label: 'Orus (objetiva)' },
-];
-
 const COLOR_OPTIONS: Array<{ value: OrbColorTheme; label: string; swatch: string }> = [
   { value: 'cyan', label: 'Azul Cortana', swatch: 'bg-sky-400 shadow-[0_0_12px_#38bdf8]' },
   { value: 'violet', label: 'Violeta Neon', swatch: 'bg-purple-400 shadow-[0_0_12px_#c084fc]' },
@@ -69,18 +60,39 @@ const SIZE_OPTIONS: Array<{ value: OrbSizeOption; label: string; hint: string }>
 ];
 
 function formatTimestamp(iso: string): string {
-  try {
-    return new Intl.DateTimeFormat('pt-BR', {
-      dateStyle: 'short',
-      timeStyle: 'short',
-    }).format(new Date(iso));
-  } catch {
-    return '';
+  return formatBrasiliaDateTime(iso);
+}
+
+function normalizeFilterText(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+function getInitialPanelTab(): PanelTab {
+  const hash = window.location.hash;
+  const queryIndex = hash.indexOf('?');
+  if (queryIndex === -1) return 'memories';
+  const params = new URLSearchParams(hash.slice(queryIndex + 1));
+  const requested = params.get('tab');
+  if (
+    requested === 'memories' ||
+    requested === 'history' ||
+    requested === 'actions' ||
+    requested === 'skills' ||
+    requested === 'notes' ||
+    requested === 'routines' ||
+    requested === 'settings'
+  ) {
+    return requested;
   }
+  return 'memories';
 }
 
 export function PanelApp() {
-  const [tab, setTab] = useState<PanelTab>('memories');
+  const [tab, setTab] = useState<PanelTab>(getInitialPanelTab);
   const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [actions, setActions] = useState<ActionLogItem[]>([]);
@@ -88,15 +100,25 @@ export function PanelApp() {
   const [notes, setNotes] = useState<MarkdownDocItem[]>([]);
   const [routines, setRoutines] = useState<RoutineItem[]>([]);
   const [settings, setSettings] = useState<CortanaSettings>({
+    assistantName: 'Cortana',
+    userName: '',
     voiceName: 'Aoede',
     orbColor: 'cyan',
     orbSize: 'medium',
+    showCaptions: false,
+    onboardingCompleted: true,
   });
+  const [nameDraft, setNameDraft] = useState('Cortana');
+  const [nameSaveFeedback, setNameSaveFeedback] = useState<string | null>(null);
+  const [userNameDraft, setUserNameDraft] = useState('');
+  const [userNameSaveFeedback, setUserNameSaveFeedback] = useState<string | null>(null);
   const [apiKeys, setApiKeys] = useState<ApiKeySummary[]>([]);
   const [newKeyInput, setNewKeyInput] = useState('');
   const [newKeyLabel, setNewKeyLabel] = useState('');
   const [keyError, setKeyError] = useState<string | null>(null);
   const [openingChrome, setOpeningChrome] = useState(false);
+  const [historyFilter, setHistoryFilter] = useState('');
+  const [showAllHistory, setShowAllHistory] = useState(false);
 
   const refreshSkillsAndNotes = async () => {
     const [loadedSkills, loadedNotes] = await Promise.all([
@@ -115,7 +137,12 @@ export function PanelApp() {
     void window.cortana.listSkills().then((items) => active && setSkills(items));
     void window.cortana.listNotes().then((items) => active && setNotes(items));
     void window.cortana.listRoutines().then((items) => active && setRoutines(items));
-    void window.cortana.getSettings().then((s) => active && setSettings(s));
+    void window.cortana.getSettings().then((s) => {
+      if (!active) return;
+      setSettings(s);
+      setNameDraft(s.assistantName);
+      setUserNameDraft(s.userName ?? '');
+    });
     void window.cortana.listApiKeys().then((items) => active && setApiKeys(items));
 
     const unsubMemories = window.cortana.onMemoriesUpdated(setMemories);
@@ -123,8 +150,13 @@ export function PanelApp() {
     const unsubActions = window.cortana.onActionsUpdated(setActions);
     const unsubNotes = window.cortana.onNotesUpdated(setNotes);
     const unsubRoutines = window.cortana.onRoutinesUpdated(setRoutines);
-    const unsubSettings = window.cortana.onSettingsUpdated(setSettings);
+    const unsubSettings = window.cortana.onSettingsUpdated((s) => {
+      setSettings(s);
+      setNameDraft(s.assistantName);
+      setUserNameDraft(s.userName ?? '');
+    });
     const unsubKeys = window.cortana.onApiKeysUpdated(setApiKeys);
+    const unsubTab = window.cortana.onPanelTab(setTab);
 
     return () => {
       active = false;
@@ -135,6 +167,7 @@ export function PanelApp() {
       unsubRoutines();
       unsubSettings();
       unsubKeys();
+      unsubTab();
     };
   }, []);
 
@@ -150,6 +183,34 @@ export function PanelApp() {
   const handleUpdateSettings = async (patch: Partial<CortanaSettings>) => {
     const updated = await window.cortana.updateSettings(patch);
     setSettings(updated);
+    setNameDraft(updated.assistantName);
+    setUserNameDraft(updated.userName ?? '');
+  };
+
+  const handleSaveAssistantName = async (e: FormEvent) => {
+    e.preventDefault();
+    const cleaned = nameDraft.replace(/\s+/g, ' ').trim();
+    if (cleaned.length < 2) {
+      setNameSaveFeedback('Digite um nome com pelo menos 2 caracteres.');
+      return;
+    }
+    const updated = await window.cortana.updateSettings({ assistantName: cleaned });
+    setSettings(updated);
+    setNameDraft(updated.assistantName);
+    setNameSaveFeedback(`Nome atualizado para ${updated.assistantName}.`);
+  };
+
+  const handleSaveUserName = async (e: FormEvent) => {
+    e.preventDefault();
+    const cleaned = userNameDraft.replace(/\s+/g, ' ').trim().slice(0, 40);
+    const updated = await window.cortana.updateSettings({ userName: cleaned });
+    setSettings(updated);
+    setUserNameDraft(updated.userName ?? '');
+    setUserNameSaveFeedback(
+      updated.userName
+        ? `Perfeito! ${updated.assistantName} agora te chama de ${updated.userName}.`
+        : 'Nome do usuário removido.',
+    );
   };
 
   const handleAddApiKey = async (e: FormEvent) => {
@@ -170,7 +231,9 @@ export function PanelApp() {
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-slate-950/70 px-5 py-3.5">
         <div className="flex items-center gap-2.5">
           <span className="inline-block h-2.5 w-2.5 rounded-full bg-cyan-400 shadow-[0_0_10px_#22d3ee]" />
-          <h1 className="text-sm font-semibold tracking-wide text-slate-50">Cortana — Painel</h1>
+          <h1 className="text-sm font-semibold tracking-wide text-slate-50">
+            {settings.assistantName} — Painel
+          </h1>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -307,74 +370,119 @@ export function PanelApp() {
           </section>
         )}
 
-        {tab === 'history' && (
-          <section aria-label="Histórico da conversa" className="mx-auto max-w-3xl space-y-3">
-            <div className="flex items-center justify-between">
-              <p className="text-xs text-slate-400">
-                Últimas mensagens registradas ({history.length})
-              </p>
-              {history.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => void window.cortana.clearHistory().then(setHistory)}
-                  className="rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-xs text-slate-300 transition-colors hover:bg-red-500/20 hover:text-red-200 cursor-pointer"
-                >
-                  Limpar histórico
-                </button>
-              )}
-            </div>
+        {tab === 'history' && (() => {
+          const normFilter = normalizeFilterText(historyFilter);
+          const filteredHistory = normFilter
+            ? history.filter((item) => {
+                const when = item.brasiliaDateTime ?? formatTimestamp(item.timestamp);
+                return (
+                  normalizeFilterText(item.text).includes(normFilter) ||
+                  normalizeFilterText(when).includes(normFilter)
+                );
+              })
+            : history;
+          const hiddenCount =
+            !normFilter && !showAllHistory && filteredHistory.length > 200
+              ? filteredHistory.length - 200
+              : 0;
+          const visibleHistory =
+            hiddenCount > 0 ? filteredHistory.slice(-200) : filteredHistory;
 
-            {history.length === 0 ? (
-              <div className="rounded-2xl border border-dashed border-white/15 bg-slate-900/40 p-8 text-center">
-                <p className="text-sm font-medium text-slate-200">Histórico vazio</p>
-                <p className="mt-1.5 text-xs text-slate-400">
-                  As falas suas e da Cortana aparecerão aqui automaticamente conforme vocês
-                  conversam.
+          return (
+            <section aria-label="Histórico da conversa" className="mx-auto max-w-3xl space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-slate-400">
+                  Memória permanente ({history.length} mensagens salvas · Horário de Brasília)
                 </p>
-              </div>
-            ) : (
-              <div className="space-y-2.5">
-                {history.map((item) => (
-                  <article
-                    key={item.id}
-                    className={`rounded-xl border px-4 py-3 ${
-                      item.role === 'user'
-                        ? 'border-cyan-500/20 bg-cyan-950/20'
-                        : 'border-violet-500/20 bg-slate-900/75'
-                    }`}
+                {history.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void window.cortana.clearHistory().then(setHistory)}
+                    className="rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-xs text-slate-300 transition-colors hover:bg-red-500/20 hover:text-red-200 cursor-pointer"
                   >
-                    <div className="flex items-center justify-between gap-2 text-[11px]">
-                      <span
-                        className={`font-semibold ${
-                          item.role === 'user' ? 'text-cyan-300' : 'text-violet-300'
-                        }`}
-                      >
-                        {item.role === 'user' ? 'Você' : 'Cortana'}
-                      </span>
-                      <span className="text-slate-500">{formatTimestamp(item.timestamp)}</span>
-                    </div>
-                    <p className="mt-1 text-sm leading-relaxed text-slate-100 whitespace-pre-wrap">
-                      {item.text}
-                    </p>
-                    {item.sources && item.sources.length > 0 && (
-                      <div className="mt-2 flex flex-wrap gap-1.5">
-                        {item.sources.map((src) => (
-                          <span
-                            key={src.uri}
-                            title={src.uri}
-                            className="rounded-md border border-sky-400/20 bg-sky-500/10 px-2 py-0.5 text-[11px] text-sky-200"
-                          >
-                            {src.title}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </article>
-                ))}
+                    Limpar histórico
+                  </button>
+                )}
               </div>
-            )}
-          </section>
-        )}
+
+              {history.length > 0 && (
+                <input
+                  type="search"
+                  value={historyFilter}
+                  onChange={(e) => setHistoryFilter(e.target.value)}
+                  placeholder="Pesquisar em todas as conversas salvas..."
+                  className="w-full rounded-xl border border-white/15 bg-slate-950/75 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 outline-none focus:border-violet-400"
+                />
+              )}
+
+              {history.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-white/15 bg-slate-900/40 p-8 text-center">
+                  <p className="text-sm font-medium text-slate-200">Histórico vazio</p>
+                  <p className="mt-1.5 text-xs text-slate-400">
+                    Tudo o que vocês conversarem daqui em diante ficará salvo permanentemente aqui.
+                  </p>
+                </div>
+              ) : visibleHistory.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-white/15 bg-slate-900/40 p-6 text-center">
+                  <p className="text-xs text-slate-300">
+                    Nenhuma conversa encontrada para &ldquo;{historyFilter}&rdquo;.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {hiddenCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllHistory(true)}
+                      className="w-full rounded-xl border border-violet-400/25 bg-violet-500/10 py-2 text-xs font-medium text-violet-200 transition-colors hover:bg-violet-500/20 cursor-pointer"
+                    >
+                      Mostrar todas as {hiddenCount} mensagens anteriores
+                    </button>
+                  )}
+                  {visibleHistory.map((item) => (
+                    <article
+                      key={item.id}
+                      className={`rounded-xl border px-4 py-3 ${
+                        item.role === 'user'
+                          ? 'border-cyan-500/20 bg-cyan-950/20'
+                          : 'border-violet-500/20 bg-slate-900/75'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span
+                          className={`font-semibold ${
+                            item.role === 'user' ? 'text-cyan-300' : 'text-violet-300'
+                          }`}
+                        >
+                          {item.role === 'user' ? 'Você' : settings.assistantName}
+                        </span>
+                        <span className="text-slate-500">
+                          {item.brasiliaDateTime ?? formatTimestamp(item.timestamp)}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-sm leading-relaxed text-slate-100 whitespace-pre-wrap">
+                        {item.text}
+                      </p>
+                      {item.sources && item.sources.length > 0 && (
+                        <div className="mt-2 flex flex-wrap gap-1.5">
+                          {item.sources.map((src) => (
+                            <span
+                              key={src.uri}
+                              title={src.uri}
+                              className="rounded-md border border-sky-400/20 bg-sky-500/10 px-2 py-0.5 text-[11px] text-sky-200"
+                            >
+                              {src.title}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </article>
+                  ))}
+                </div>
+              )}
+            </section>
+          );
+        })()}
 
         {tab === 'actions' && (
           <section aria-label="Ações executadas no PC" className="mx-auto max-w-3xl space-y-3">
@@ -632,16 +740,109 @@ export function PanelApp() {
         )}
 
         {tab === 'settings' && (
-          <section aria-label="Ajustes da Cortana" className="mx-auto max-w-2xl space-y-6">
+          <section aria-label="Ajustes da assistente" className="mx-auto max-w-2xl space-y-6">
+            <form
+              onSubmit={(e) => void handleSaveAssistantName(e)}
+              className="rounded-2xl border border-white/10 bg-slate-900/70 p-4"
+            >
+              <label
+                htmlFor="cortana-name-input"
+                className="block text-sm font-semibold text-slate-100"
+              >
+                Nome da assistente de IA
+              </label>
+              <p className="mt-1 text-xs text-slate-400">
+                Mantenha Cortana como padrão ou escolha outro nome (de 2 a 40 caracteres). Aplicado
+                imediatamente.
+              </p>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <input
+                  id="cortana-name-input"
+                  type="text"
+                  minLength={2}
+                  maxLength={40}
+                  value={nameDraft}
+                  onChange={(e) => {
+                    setNameDraft(e.target.value);
+                    if (nameSaveFeedback) setNameSaveFeedback(null);
+                  }}
+                  className="min-w-[200px] flex-1 rounded-xl border border-white/15 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-cyan-400"
+                />
+                <button
+                  type="submit"
+                  className="rounded-xl border border-cyan-400/40 bg-cyan-500/20 px-3.5 py-2 text-xs font-semibold text-cyan-100 hover:bg-cyan-500/30 cursor-pointer"
+                >
+                  Salvar nome
+                </button>
+                {settings.assistantName !== 'Cortana' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNameSaveFeedback('Padrão restaurado para Cortana.');
+                      void handleUpdateSettings({ assistantName: 'Cortana' });
+                    }}
+                    className="rounded-xl border border-white/15 bg-white/5 px-3 py-2 text-xs font-medium text-slate-300 hover:bg-white/10 cursor-pointer"
+                  >
+                    Restaurar Cortana
+                  </button>
+                )}
+              </div>
+              {nameSaveFeedback && (
+                <p role="status" aria-live="polite" className="mt-2 text-xs text-cyan-200">
+                  {nameSaveFeedback}
+                </p>
+              )}
+            </form>
+
+            <form
+              onSubmit={(e) => void handleSaveUserName(e)}
+              className="rounded-2xl border border-white/10 bg-slate-900/70 p-4"
+            >
+              <label
+                htmlFor="cortana-username-input"
+                className="block text-sm font-semibold text-slate-100"
+              >
+                Seu nome
+              </label>
+              <p className="mt-1 text-xs text-slate-400">
+                Como {settings.assistantName} deve te chamar em saudações (&ldquo;Bom dia, {'{seu nome}'}!&rdquo;) e conversas.
+              </p>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <input
+                  id="cortana-username-input"
+                  type="text"
+                  maxLength={40}
+                  placeholder="Ex.: Lucas"
+                  value={userNameDraft}
+                  onChange={(e) => {
+                    setUserNameDraft(e.target.value);
+                    if (userNameSaveFeedback) setUserNameSaveFeedback(null);
+                  }}
+                  className="min-w-[200px] flex-1 rounded-xl border border-white/15 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 outline-none focus:border-cyan-400"
+                />
+                <button
+                  type="submit"
+                  className="rounded-xl border border-cyan-400/40 bg-cyan-500/20 px-3.5 py-2 text-xs font-semibold text-cyan-100 hover:bg-cyan-500/30 cursor-pointer"
+                >
+                  Salvar seu nome
+                </button>
+              </div>
+              {userNameSaveFeedback && (
+                <p role="status" aria-live="polite" className="mt-2 text-xs text-cyan-200">
+                  {userNameSaveFeedback}
+                </p>
+              )}
+            </form>
+
             <div className="rounded-2xl border border-white/10 bg-slate-900/70 p-4">
               <label
                 htmlFor="cortana-voice-select"
                 className="block text-sm font-semibold text-slate-100"
               >
-                Voz da Cortana
+                Voz e estilo de áudio de {settings.assistantName}
               </label>
               <p className="mt-1 text-xs text-slate-400">
-                A nova voz passa a valer a partir da próxima conversa.
+                A voz selecionada é aplicada na conversa em andamento ou na próxima ativação.
               </p>
               <select
                 id="cortana-voice-select"
@@ -708,59 +909,304 @@ export function PanelApp() {
             </div>
 
             <div className="rounded-2xl border border-white/10 bg-slate-900/70 p-4">
+              <div className="flex items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-100">
+                    Legendas flutuantes (texto abaixo da esfera)
+                  </h2>
+                  <p className="mt-1 text-xs text-slate-400">
+                    Desativado por padrão para manter apenas a esfera e a voz. O histórico continua salvo na aba Histórico.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.showCaptions}
+                  onClick={() => void handleUpdateSettings({ showCaptions: !settings.showCaptions })}
+                  className={`shrink-0 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-colors cursor-pointer ${
+                    settings.showCaptions
+                      ? 'border-cyan-400/60 bg-cyan-500/20 text-cyan-100'
+                      : 'border-white/15 bg-slate-950/70 text-slate-300 hover:bg-white/5'
+                  }`}
+                >
+                  {settings.showCaptions ? 'Ativadas' : 'Desativadas'}
+                </button>
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-white/10 bg-slate-900/70 p-4">
+              <h2 className="text-sm font-semibold text-slate-100">Atalhos globais do teclado</h2>
+              <p className="mt-1 text-xs text-slate-400">
+                Funcionam em qualquer janela do Windows para acionar {settings.assistantName} rapidamente.
+              </p>
+              <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 text-xs">
+                <div className="flex items-center justify-between rounded-xl border border-white/10 bg-slate-950/60 px-3 py-2">
+                  <span className="text-slate-300">Ativar / pausar voz</span>
+                  <kbd className="rounded bg-white/10 px-2 py-0.5 font-mono text-[11px] text-cyan-200">
+                    Ctrl+Alt+Espaço
+                  </kbd>
+                </div>
+                <div className="flex items-center justify-between rounded-xl border border-white/10 bg-slate-950/60 px-3 py-2">
+                  <span className="text-slate-300">Atalho alternativo de voz</span>
+                  <kbd className="rounded bg-white/10 px-2 py-0.5 font-mono text-[11px] text-cyan-200">
+                    Ctrl+Alt+J
+                  </kbd>
+                </div>
+                <div className="flex items-center justify-between rounded-xl border border-white/10 bg-slate-950/60 px-3 py-2">
+                  <span className="text-slate-300">Ligar / desligar visão de tela</span>
+                  <kbd className="rounded bg-white/10 px-2 py-0.5 font-mono text-[11px] text-cyan-200">
+                    Ctrl+Alt+V
+                  </kbd>
+                </div>
+                <div className="flex items-center justify-between rounded-xl border border-white/10 bg-slate-950/60 px-3 py-2">
+                  <span className="text-slate-300">Mostrar / ocultar esfera</span>
+                  <kbd className="rounded bg-white/10 px-2 py-0.5 font-mono text-[11px] text-cyan-200">
+                    Ctrl+Alt+H
+                  </kbd>
+                </div>
+                <div className="flex items-center justify-between rounded-xl border border-white/10 bg-slate-950/60 px-3 py-2 sm:col-span-2">
+                  <span className="text-slate-300">Freio de emergência (interromper ação)</span>
+                  <kbd className="rounded bg-white/10 px-2 py-0.5 font-mono text-[11px] text-amber-200">
+                    Ctrl+Alt+P
+                  </kbd>
+                </div>
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-white/10 bg-slate-900/70 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-sm font-semibold text-slate-100">
-                    Chaves da API Gemini (rotação automática)
+                    Controle de Cota e Chaves da API Gemini
                   </h2>
                   <p className="mt-1 text-xs text-slate-400">
-                    Se uma chave atingir a cota, a Cortana troca de modelo e passa para a próxima chave automaticamente.
+                    Acompanhe o consumo diário por chave. Quando uma cota terminar, a próxima chave assume automaticamente de forma silenciosa.
                   </p>
                 </div>
-                {apiKeys.some((k) => k.status === 'cooldown') && (
-                  <button
-                    type="button"
-                    onClick={() => void window.cortana.resetKeyCooldowns().then(setApiKeys)}
-                    className="rounded-lg border border-cyan-400/35 bg-cyan-500/15 px-2.5 py-1 text-xs text-cyan-200 hover:bg-cyan-500/25 cursor-pointer"
-                  >
-                    Liberar pausas
-                  </button>
-                )}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {apiKeys.some((k) => (k.usage?.requestsToday ?? 0) > 0 || (k.usage?.totalRequests ?? 0) > 0) && (
+                    <button
+                      type="button"
+                      onClick={() => void window.cortana.resetKeyUsage().then(setApiKeys)}
+                      className="rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-xs text-slate-300 hover:bg-white/10 cursor-pointer"
+                    >
+                      Zerar contadores
+                    </button>
+                  )}
+                  {apiKeys.some((k) => k.status === 'cooldown') && (
+                    <button
+                      type="button"
+                      onClick={() => void window.cortana.resetKeyCooldowns().then(setApiKeys)}
+                      className="rounded-lg border border-cyan-400/35 bg-cyan-500/15 px-2.5 py-1 text-xs text-cyan-200 hover:bg-cyan-500/25 cursor-pointer"
+                    >
+                      Liberar pausas
+                    </button>
+                  )}
+                </div>
               </div>
 
-              <div className="mt-3 space-y-2">
-                {apiKeys.map((k) => (
-                  <div
-                    key={k.id}
-                    className="flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-slate-950/60 px-3 py-2 text-xs"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span
-                          className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
-                            k.status === 'active'
-                              ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-200'
-                              : 'border-amber-400/35 bg-amber-500/15 text-amber-200'
-                          }`}
-                        >
-                          {k.status === 'active' ? 'Ativa' : 'Em pausa por cota'}
-                        </span>
-                        <span className="font-medium text-slate-100">{k.label}</span>
-                      </div>
-                      <p className="mt-0.5 font-mono text-[11px] text-slate-400">{k.masked}</p>
+              {apiKeys.length > 0 && (() => {
+                const activeCount = apiKeys.filter((k) => k.status === 'active').length;
+                const pausedCount = apiKeys.length - activeCount;
+                const totalToday = apiKeys.reduce((acc, k) => acc + (k.usage?.requestsToday ?? 0), 0);
+                const totalAllTime = apiKeys.reduce((acc, k) => acc + (k.usage?.totalRequests ?? 0), 0);
+                return (
+                  <div className="mt-3 grid grid-cols-2 gap-2 rounded-xl border border-white/10 bg-slate-950/70 p-3 text-xs sm:grid-cols-4">
+                    <div>
+                      <span className="block text-[11px] text-slate-400">Consumo hoje</span>
+                      <span className="font-semibold text-slate-100">{totalToday} req</span>
                     </div>
-
-                    {k.source === 'panel' && (
-                      <button
-                        type="button"
-                        onClick={() => void window.cortana.removeApiKey(k.id).then(setApiKeys)}
-                        className="rounded-lg border border-red-400/25 bg-red-500/10 px-2.5 py-1 text-xs text-red-200 hover:bg-red-500/25 cursor-pointer"
-                      >
-                        Remover
-                      </button>
-                    )}
+                    <div>
+                      <span className="block text-[11px] text-slate-400">Histórico acumulado</span>
+                      <span className="font-semibold text-slate-100">{totalAllTime} req</span>
+                    </div>
+                    <div>
+                      <span className="block text-[11px] text-slate-400">Disponibilidade</span>
+                      <span className="font-semibold text-emerald-300">
+                        {activeCount} ativa{activeCount === 1 ? '' : 's'}
+                        {pausedCount > 0 ? ` · ${pausedCount} em pausa` : ''}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="block text-[11px] text-slate-400">Failover</span>
+                      <span className={`font-semibold ${apiKeys.length >= 2 ? 'text-cyan-300' : 'text-amber-300'}`}>
+                        {apiKeys.length >= 2 ? 'Silencioso ativo' : 'Adicione 2ª chave'}
+                      </span>
+                    </div>
                   </div>
-                ))}
+                );
+              })()}
+
+              <div className="mt-3 space-y-2.5">
+                {apiKeys.map((k, idx) => {
+                  const isAuthError = k.status === 'cooldown' && k.cooldownKind === 'auth';
+                  const isPrimary = idx === 0 || Boolean(k.isPreferred);
+                  const usage = k.usage;
+                  const reqToday = usage?.requestsToday ?? 0;
+                  const liveToday = usage?.liveSessionsToday ?? 0;
+                  const compToday = usage?.computerUseCallsToday ?? 0;
+                  const quotaHits = usage?.quotaHitsToday ?? 0;
+                  const dailyLimit = usage?.dailyLimit;
+                  const pct =
+                    dailyLimit && dailyLimit > 0
+                      ? Math.min(100, Math.round((reqToday / dailyLimit) * 100))
+                      : null;
+                  const cooldownEndLabel = k.cooldownUntil
+                    ? formatBrasiliaDateTime(k.cooldownUntil)
+                    : null;
+
+                  return (
+                    <div
+                      key={k.id}
+                      className={`rounded-xl border px-3 py-2.5 text-xs ${
+                        k.isCurrentSession
+                          ? 'border-cyan-400/45 bg-cyan-950/20'
+                          : 'border-white/10 bg-slate-950/60'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                                k.isCurrentSession
+                                  ? 'border-cyan-400/50 bg-cyan-500/20 text-cyan-100'
+                                  : k.status === 'active'
+                                    ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-200'
+                                    : isAuthError
+                                      ? 'border-red-400/35 bg-red-500/15 text-red-200'
+                                      : 'border-amber-400/35 bg-amber-500/15 text-amber-200'
+                              }`}
+                            >
+                              {k.isCurrentSession
+                                ? 'Em uso agora'
+                                : k.status === 'active'
+                                  ? isPrimary
+                                    ? 'Principal · Pronta'
+                                    : 'Reserva pronta'
+                                  : isAuthError
+                                    ? 'Chave recusada'
+                                    : 'Em pausa por cota'}
+                            </span>
+                            <span className="font-medium text-slate-100">{k.label}</span>
+                            <span className="font-mono text-[11px] text-slate-400">{k.masked}</span>
+                          </div>
+
+                          <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-300">
+                            <span>
+                              Hoje: <strong className="text-slate-100">{reqToday}</strong> req
+                              {(liveToday > 0 || compToday > 0) && (
+                                <span className="text-slate-400">
+                                  {' '}
+                                  ({liveToday} voz · {compToday} visão/ações)
+                                </span>
+                              )}
+                            </span>
+                            <span className="text-slate-400">
+                              Total: <strong className="text-slate-200">{usage?.totalRequests ?? 0}</strong>
+                            </span>
+                            {quotaHits > 0 && (
+                              <span className="text-amber-300">
+                                {quotaHits} {quotaHits === 1 ? 'pausa por cota' : 'pausas por cota'} hoje
+                              </span>
+                            )}
+                            {usage?.lastUsedAt && (
+                              <span className="text-slate-400">
+                                Último uso: {formatBrasiliaDateTime(usage.lastUsedAt)}
+                              </span>
+                            )}
+                          </div>
+
+                          {pct !== null && dailyLimit && (
+                            <div className="mt-2">
+                              <div className="flex items-center justify-between text-[11px] text-slate-400">
+                                <span>
+                                  Meta diária: {reqToday} / {dailyLimit} req
+                                </span>
+                                <span
+                                  className={
+                                    pct >= 90
+                                      ? 'text-red-300'
+                                      : pct >= 70
+                                        ? 'text-amber-300'
+                                        : 'text-emerald-300'
+                                  }
+                                >
+                                  {pct}%
+                                </span>
+                              </div>
+                              <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                                <div
+                                  className={`h-full rounded-full transition-all ${
+                                    pct >= 90
+                                      ? 'bg-red-400'
+                                      : pct >= 70
+                                        ? 'bg-amber-400'
+                                        : 'bg-emerald-400'
+                                  }`}
+                                  style={{ width: `${pct}%` }}
+                                />
+                              </div>
+                            </div>
+                          )}
+
+                          <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                            <label htmlFor={`limit-${k.id}`}>Limite diário (opcional):</label>
+                            <input
+                              id={`limit-${k.id}`}
+                              type="number"
+                              min={0}
+                              step={50}
+                              placeholder="Sem limite"
+                              defaultValue={dailyLimit ?? ''}
+                              onBlur={(e) => {
+                                const val = Number(e.target.value.trim());
+                                const nextLimit = Number.isFinite(val) && val > 0 ? val : null;
+                                if ((dailyLimit ?? null) !== nextLimit) {
+                                  void window.cortana.setKeyDailyLimit(k.id, nextLimit).then(setApiKeys);
+                                }
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  (e.currentTarget as HTMLInputElement).blur();
+                                }
+                              }}
+                              className="w-24 rounded-lg border border-white/10 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-100 placeholder:text-slate-500 outline-none focus:border-cyan-400"
+                            />
+                          </div>
+
+                          {k.status === 'cooldown' && (
+                            <p className="mt-1.5 text-[11px] text-amber-300/90">
+                              {k.reason || 'Cota atingida.'}
+                              {cooldownEndLabel ? ` (Retorno automático: ${cooldownEndLabel})` : ''}
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {(!isPrimary || k.status === 'cooldown') && (
+                            <button
+                              type="button"
+                              onClick={() => void window.cortana.setPreferredApiKey(k.id).then(setApiKeys)}
+                              className="rounded-lg border border-cyan-400/25 bg-cyan-500/10 px-2.5 py-1 text-xs text-cyan-200 hover:bg-cyan-500/25 cursor-pointer"
+                            >
+                              Usar agora
+                            </button>
+                          )}
+                          {k.source === 'panel' && (
+                            <button
+                              type="button"
+                              onClick={() => void window.cortana.removeApiKey(k.id).then(setApiKeys)}
+                              className="rounded-lg border border-red-400/25 bg-red-500/10 px-2.5 py-1 text-xs text-red-200 hover:bg-red-500/25 cursor-pointer"
+                            >
+                              Remover
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
 
               <form onSubmit={(e) => void handleAddApiKey(e)} className="mt-3 space-y-2">

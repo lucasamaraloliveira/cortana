@@ -14,6 +14,64 @@ body,
   font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
 }
 
+:root {
+  color-scheme: dark;
+  --cortana-accent: #22d3ee;
+}
+
+.cortana-form {
+  accent-color: var(--cortana-accent);
+}
+
+.cortana-form :is(input, select, button):focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 2px;
+}
+
+@supports not (accent-color: var(--cortana-accent)) {
+  .cortana-form input[type="radio"].cortana-radio {
+    position: absolute;
+    clip-path: inset(50%);
+    overflow: hidden;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    border: 0;
+    white-space: nowrap;
+  }
+
+  .cortana-form input[type="radio"].cortana-radio + span {
+    position: relative;
+    padding-inline-start: 1.5rem;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .cortana-form input[type="radio"].cortana-radio + span::before {
+    content: "";
+    position: absolute;
+    inset-inline-start: 0;
+    width: 1rem;
+    height: 1rem;
+    border-radius: 9999px;
+    border: 2px solid #94a3b8;
+    background: transparent;
+    box-sizing: border-box;
+  }
+
+  .cortana-form input[type="radio"].cortana-radio:checked + span::before {
+    border-color: var(--cortana-accent);
+    box-shadow: inset 0 0 0 3px #090d16;
+    background: var(--cortana-accent);
+  }
+
+  .cortana-form input[type="radio"].cortana-radio:focus-visible + span::before {
+    outline: 2px solid #38bdf8;
+    outline-offset: 2px;
+  }
+}
+
 .cortana-context-popover[popover] {
   margin: 0;
   padding: 0;

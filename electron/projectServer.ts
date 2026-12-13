@@ -33,7 +33,14 @@ export function serveProjectDist(distDir: string): Promise<string> {
     const server = http.createServer((req, res) => {
       try {
         const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
-        let relPath = decodeURIComponent(reqUrl.pathname);
+        let relPath: string;
+        try {
+          relPath = decodeURIComponent(reqUrl.pathname);
+        } catch {
+          res.writeHead(400);
+          res.end('Bad Request');
+          return;
+        }
         if (relPath === '/' || relPath === '') {
           relPath = '/index.html';
         }
@@ -41,7 +48,8 @@ export function serveProjectDist(distDir: string): Promise<string> {
         const safeRel = path.normalize(relPath).replace(/^(\.\.[/\\])+/, '');
         let targetPath = path.resolve(resolvedDist, `.${path.sep}${safeRel}`);
 
-        if (!targetPath.startsWith(resolvedDist)) {
+        const relToDist = path.relative(resolvedDist, targetPath);
+        if (!relToDist || relToDist.startsWith('..') || path.isAbsolute(relToDist)) {
           res.writeHead(403);
           res.end('Forbidden');
           return;

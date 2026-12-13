@@ -1,4 +1,8 @@
-export function translateCortanaError(err: unknown, closeCode?: number): string {
+export function translateCortanaError(
+  err: unknown,
+  closeCode?: number,
+  modelName = 'Live API',
+): string {
   if (typeof err === 'string' && err.trim().length > 0 && isLikelyPortugueseMessage(err)) {
     return err;
   }
@@ -29,7 +33,8 @@ export function translateCortanaError(err: unknown, closeCode?: number): string 
     lower.includes('billing') ||
     lower.includes('credit') ||
     lower.includes('resource_exhausted') ||
-    lower.includes('rate limit')
+    lower.includes('rate limit') ||
+    lower.includes('too many requests')
   ) {
     return 'Sua conta Gemini está sem crédito ou atingiu o limite de uso. Verifique o faturamento da sua chave.';
   }
@@ -38,22 +43,25 @@ export function translateCortanaError(err: unknown, closeCode?: number): string 
     closeCode === 4001 ||
     closeCode === 4003 ||
     lower.includes('api_key_invalid') ||
-    lower.includes('api key') ||
+    lower.includes('api key not valid') ||
+    lower.includes('invalid api key') ||
     lower.includes('unauthenticated') ||
     lower.includes('permission_denied') ||
     lower.includes('unauthorized') ||
-    lower.includes('forbidden') ||
-    lower.includes('token')
+    lower.includes('forbidden')
   ) {
-    return 'A chave ou token do Gemini foi recusado. Confira sua GEMINI_API_KEY no arquivo .env.';
+    return 'A chave do Gemini foi recusada. Confira sua chave em Ajustes ou no arquivo .env.';
   }
 
   if (
     closeCode === 1008 ||
     lower.includes('not_found') ||
-    lower.includes('model') && lower.includes('not')
+    lower.includes('not found') ||
+    lower.includes('not supported') ||
+    lower.includes('no longer available') ||
+    (lower.includes('model') && lower.includes('not'))
   ) {
-    return 'O modelo gemini-4-live foi recusado ou não está disponível para esta chave.';
+    return `O modelo ${modelName} foi recusado ou não está disponível para esta chave.`;
   }
 
   if (

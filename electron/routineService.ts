@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { app } from 'electron';
+import { addDaysToDateKey, getBrasiliaClock } from './brasiliaTime';
 import { normalizeDocKey, readNote, readSkill } from './skillsNotesService';
 
 export interface RoutineItem {
@@ -67,16 +68,11 @@ function writeRoutinesFile(items: RoutineItem[]): void {
 }
 
 export function formatLocalDate(date: Date): string {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  return getBrasiliaClock(date).dateKey;
 }
 
 export function formatLocalTime(date: Date): string {
-  const h = String(date.getHours()).padStart(2, '0');
-  const min = String(date.getMinutes()).padStart(2, '0');
-  return `${h}:${min}`;
+  return getBrasiliaClock(date).timeHM;
 }
 
 export function normalizeRoutineTime(raw: string): string | null {
@@ -153,12 +149,11 @@ export function createRoutine(input: CreateRoutineInput): {
   const now = new Date();
   let onceDate = input.onceDate?.trim() || undefined;
   if (scheduleType === 'once' && !onceDate) {
-    const nowTime = formatLocalTime(now);
-    const targetDate = new Date(now);
-    if (normalizedTime <= nowTime) {
-      targetDate.setDate(targetDate.getDate() + 1);
-    }
-    onceDate = formatLocalDate(targetDate);
+    const clock = getBrasiliaClock(now);
+    onceDate =
+      normalizedTime <= clock.timeHM
+        ? addDaysToDateKey(clock.dateKey, 1)
+        : clock.dateKey;
   }
 
   const inferred = inferDefaultsForRoutine(input);

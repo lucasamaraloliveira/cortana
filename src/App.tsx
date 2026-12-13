@@ -4,6 +4,8 @@ import { ContextMenu } from './components/ContextMenu';
 import { CortanaOrb } from './components/CortanaOrb';
 import { LocalChatPanel } from './components/LocalChatPanel';
 import { CortanaLiveClient } from './lib/geminiLive';
+import { getBrasiliaClock } from './lib/brasiliaTime';
+import { pickPersonalizedGreeting } from './lib/greetings';
 import { executeLocalCommand, type LocalChatMessage } from './lib/localFallback';
 import type {
   CortanaSettings,
@@ -15,6 +17,7 @@ import type {
 export default function App() {
   const [state, setState] = useState<CortanaState>('idle');
   const [visionEnabled, setVisionEnabled] = useState(false);
+  const [visionFullScreen, setVisionFullScreen] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [liveAction, setLiveAction] = useState<LiveActionStatus | null>(null);
@@ -23,9 +26,13 @@ export default function App() {
   const [localBusy, setLocalBusy] = useState(false);
   const [localMessages, setLocalMessages] = useState<LocalChatMessage[]>([]);
   const [settings, setSettings] = useState<CortanaSettings>({
+    assistantName: 'Cortana',
+    userName: '',
     voiceName: 'Aoede',
     orbColor: 'cyan',
     orbSize: 'medium',
+    showCaptions: false,
+    onboardingCompleted: true,
   });
   const [transcript, setTranscript] = useState<TranscriptState>({
     userText: '',
@@ -46,9 +53,11 @@ export default function App() {
   const lastIgnoreRef = useRef<boolean | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const localModeRef = useRef(false);
+  const settingsRef = useRef(settings);
 
   menuOpenRef.current = menuState.open;
   localModeRef.current = localMode;
+  settingsRef.current = settings;
 
   const updateIgnoreMouseEvents = useCallback((ignore: boolean) => {
     if (lastIgnoreRef.current === ignore) return;
@@ -87,6 +96,7 @@ export default function App() {
 
     const unsubSettings = window.cortana?.onSettingsUpdated((updated) => {
       setSettings(updated);
+      void clientRef.current?.applyIdentitySettings(updated);
     });
 
     const client = new CortanaLiveClient({
@@ -111,12 +121,18 @@ export default function App() {
       onNotice: (text) => {
         showTemporaryNotice(text);
       },
+      onVisionChange: (enabled, fullScreen) => {
+        setVisionEnabled(enabled);
+        setVisionFullScreen(enabled ? Boolean(fullScreen) : false);
+      },
       onQuotaExhausted: () => {
         setLocalMode(true);
         setErrorMessage(null);
         setState('idle');
+        const greeting = getBrasiliaClock().greeting;
+        const userSuffix = settingsRef.current.userName ? `, ${settingsRef.current.userName}` : '';
         const fallbackMsg =
-          'A cota do Gemini acabou. Ativei o Modo Texto Local: podemos conversar por texto e eu abro soluções, programas, sites, navegadores e notas sem usar IA.';
+          `${greeting}${userSuffix}! A cota do Gemini acabou. Ativei o Modo Texto Local: podemos conversar por texto e eu abro soluções, programas, sites, navegadores e notas sem usar IA.`;
         setLocalMessages((prev) => {
           if (prev.length > 0 && prev[prev.length - 1]?.text === fallbackMsg) return prev;
           return [
@@ -133,11 +149,28 @@ export default function App() {
       },
     });
 
+    const unsubActions = window.cortana?.onCurrentAction?.((live) => {
+      setLiveAction(live);
+    });
+
+    const unsubKeys = window.cortana?.onApiKeysUpdated((items) => {
+      if (localModeRef.current && items.some((k) => k.status === 'active')) {
+        showTemporaryNotice('Nova chave ativa! Clique em Tentar Gemini');
+      }
+    });
+
     clientRef.current = client;
+    const handleBeforeUnload = () => {
+      clientRef.current?.flushPendingHistory();
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
     window.cortana?.notifyReady();
 
     return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
       unsubSettings?.();
+      unsubActions?.();
+      unsubKeys?.();
       if (noticeTimerRef.current !== null) {
         window.clearTimeout(noticeTimerRef.current);
       }
@@ -153,14 +186,14 @@ export default function App() {
     if (localModeRef.current) {
       setLocalMode(false);
       setErrorMessage(null);
-      void client.start();
+      void client.start({ greetOnConnect: true });
       return;
     }
 
     const current = client.getState();
     if (current === 'idle' || current === 'error') {
       setErrorMessage(null);
-      void client.start();
+      void client.start({ greetOnConnect: true });
     } else {
       void client.stop();
     }
@@ -169,6 +202,7 @@ export default function App() {
   const toggleVision = useCallback(() => {
     setVisionEnabled((prev) => {
       const next = !prev;
+      setVisionFullScreen(false);
       const client = clientRef.current;
       if (client) {
         client.setVisionEnabled(next);
@@ -176,7 +210,7 @@ export default function App() {
           const current = client.getState();
           if (current === 'idle' || current === 'error') {
             setErrorMessage(null);
-            void client.start();
+            void client.start({ greetOnConnect: false });
           }
         }
       }
@@ -184,6 +218,21 @@ export default function App() {
       return next;
     });
   }, [showTemporaryNotice]);
+
+  useEffect(() => {
+    const activeVision =
+      visionEnabled && (state === 'listening' || state === 'speaking' || state === 'connecting');
+    window.cortana?.setVisionState(activeVision, visionFullScreen);
+  }, [visionEnabled, visionFullScreen, state]);
+
+  useEffect(() => {
+    if (!window.cortana?.onActivateWithGreeting) return;
+    return window.cortana.onActivateWithGreeting((clock) => {
+      setLocalMode(false);
+      setErrorMessage(null);
+      void clientRef.current?.activateWithTimeGreeting(clock);
+    });
+  }, []);
 
   useEffect(() => {
     if (!window.cortana?.onToggleConversation) return;
@@ -299,6 +348,9 @@ export default function App() {
     setMenuState((prev) => (prev.open ? { ...prev, open: false } : prev));
   }, []);
 
+  const localMessagesRef = useRef(settings.assistantName);
+  localMessagesRef.current = settings.assistantName;
+
   const handleLocalSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const cmd = localInput.trim();
@@ -308,7 +360,7 @@ export default function App() {
     setLocalInput('');
     appendLocalMessage('user', cmd);
     try {
-      const result = await executeLocalCommand(cmd);
+      const result = await executeLocalCommand(cmd, localMessagesRef.current, settingsRef.current.userName);
       appendLocalMessage('assistant', result.reply);
       setState('idle');
     } catch (err) {
@@ -333,11 +385,17 @@ export default function App() {
     setState('idle');
     setLocalMessages((prev) => {
       if (prev.length > 0) return prev;
+      const clock = getBrasiliaClock();
+      const personalized = pickPersonalizedGreeting(
+        clock,
+        settingsRef.current.userName,
+        settingsRef.current.assistantName,
+      );
       return [
         {
           id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
           role: 'assistant',
-          text: 'Modo Texto Local ativo (sem uso de IA). Diga em texto o que quer abrir ou executar.',
+          text: `${personalized} (Modo Texto Local ativo — diga em texto o que quer abrir ou executar.)`,
           timestamp: new Date().toISOString(),
         },
       ];
@@ -345,20 +403,25 @@ export default function App() {
   }, []);
 
   const handleRetryGemini = async () => {
-    await window.cortana.resetKeyCooldowns();
+    const keys = await window.cortana.listApiKeys();
+    const hasActiveKey = keys.some((k) => k.status === 'active');
+    if (!hasActiveKey) {
+      await window.cortana.resetKeyCooldowns();
+    }
     setLocalMode(false);
     setErrorMessage(null);
-    void clientRef.current?.start();
+    void clientRef.current?.start({ greetOnConnect: true });
   };
 
   const getInputLevel = useCallback(() => inputLevelRef.current, []);
   const getOutputLevel = useCallback(() => clientRef.current?.getOutputLevel() ?? 0, []);
 
   return (
-    <main className="flex h-screen w-screen flex-col items-center justify-start pt-2 px-3">
+    <main className="flex h-screen w-screen flex-col-reverse items-center justify-start pb-2 px-3">
       <CortanaOrb
         state={state}
         visionEnabled={visionEnabled}
+        assistantName={settings.assistantName}
         orbColor={settings.orbColor}
         orbSize={settings.orbSize}
         getInputLevel={getInputLevel}
@@ -372,6 +435,8 @@ export default function App() {
         <Captions
           state={state}
           visionEnabled={visionEnabled}
+          showCaptions={settings.showCaptions}
+          assistantName={settings.assistantName}
           reconnecting={reconnecting}
           transcript={transcript}
           errorMessage={errorMessage}
@@ -384,6 +449,7 @@ export default function App() {
           messages={localMessages}
           inputValue={localInput}
           busy={localBusy}
+          assistantName={settings.assistantName}
           onInputChange={setLocalInput}
           onSubmit={(e) => void handleLocalSubmit(e)}
           onClearMessages={() => setLocalMessages([])}
@@ -396,10 +462,10 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className="pointer-events-none mt-1.5 flex w-full max-w-[310px] items-center gap-2 rounded-full border border-white/12 bg-slate-950/86 px-3 py-1 text-[11px] text-slate-200 shadow-lg backdrop-blur-md"
+          className="pointer-events-none mb-1.5 flex w-full max-w-[320px] items-center gap-2 rounded-2xl border border-cyan-400/25 bg-slate-950/88 px-3 py-1.5 text-[11px] text-slate-100 shadow-lg backdrop-blur-md"
         >
           <span
-            className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
+            className={`inline-block h-2 w-2 shrink-0 rounded-full ${
               liveAction.status === 'running'
                 ? 'bg-cyan-400 animate-ping'
                 : liveAction.status === 'waiting_confirmation'
@@ -411,7 +477,9 @@ export default function App() {
                       : 'bg-red-400'
             }`}
           />
-          <span className="truncate">{liveAction.summary}</span>
+          <span className="truncate font-medium">
+            {liveAction.status === 'running' ? `Pensando: ${liveAction.summary}` : liveAction.summary}
+          </span>
         </div>
       )}
 
@@ -420,9 +488,13 @@ export default function App() {
         x={menuState.x}
         y={menuState.y}
         localMode={localMode}
+        visionEnabled={visionEnabled}
+        assistantName={settings.assistantName}
         onClose={handleCloseContextMenu}
+        onToggleVision={toggleVision}
         onToggleLocalMode={handleToggleLocalMode}
         onOpenPanel={() => window.cortana?.openPanel()}
+        onOpenSettings={() => window.cortana?.openPanel('settings')}
         onQuit={() => window.cortana?.quit()}
       />
     </main>

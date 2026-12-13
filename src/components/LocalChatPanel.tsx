@@ -5,6 +5,7 @@ interface LocalChatPanelProps {
   messages: LocalChatMessage[];
   inputValue: string;
   busy: boolean;
+  assistantName?: string;
   onInputChange: (value: string) => void;
   onSubmit: (e: FormEvent) => void;
   onClearMessages: () => void;
@@ -16,6 +17,7 @@ export function LocalChatPanel({
   messages,
   inputValue,
   busy,
+  assistantName = 'Cortana',
   onInputChange,
   onSubmit,
   onClearMessages,
@@ -37,7 +39,7 @@ export function LocalChatPanel({
     <section
       data-interactive="true"
       aria-label="Conversa em texto local"
-      className="mt-1.5 flex w-full max-w-[316px] flex-col rounded-2xl border border-amber-400/35 bg-slate-950/92 p-2.5 shadow-2xl backdrop-blur-md"
+      className="mb-1.5 flex w-full max-w-[316px] flex-col rounded-2xl border border-amber-400/35 bg-slate-950/92 p-2.5 shadow-2xl backdrop-blur-md"
     >
       <div className="mb-1.5 flex items-center justify-between gap-2">
         <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200">
@@ -87,7 +89,7 @@ export function LocalChatPanel({
                     isUser ? 'text-cyan-300' : 'text-violet-300'
                   }`}
                 >
-                  {isUser ? 'Você:' : 'Cortana:'}
+                  {isUser ? 'Você:' : `${assistantName}:`}
                 </span>
                 <span>{msg.text}</span>
               </div>
@@ -100,7 +102,7 @@ export function LocalChatPanel({
         <input
           ref={inputRef}
           type="text"
-          aria-label="Mensagem para a Cortana"
+          aria-label={`Mensagem para ${assistantName}`}
           data-interactive="true"
           value={inputValue}
           onChange={(e) => onInputChange(e.target.value)}

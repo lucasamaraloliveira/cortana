@@ -1,18 +1,51 @@
-import { StrictMode } from 'react';
+import { StrictMode, Suspense, lazy } from 'react';
 import { createRoot } from 'react-dom/client';
 import './index.css';
 import App from './App';
-import { DiagramCardApp } from './components/DiagramCardApp';
-import { PanelApp } from './components/PanelApp';
+
+const DiagramCardApp = lazy(() =>
+  import('./components/DiagramCardApp').then((m) => ({ default: m.DiagramCardApp })),
+);
+const OnboardingApp = lazy(() =>
+  import('./components/OnboardingApp').then((m) => ({ default: m.OnboardingApp })),
+);
+const PanelApp = lazy(() =>
+  import('./components/PanelApp').then((m) => ({ default: m.PanelApp })),
+);
+const ScreenOverlayApp = lazy(() =>
+  import('./components/ScreenOverlayApp').then((m) => ({ default: m.ScreenOverlayApp })),
+);
 
 const hash = window.location.hash;
 
 function RootView() {
-  if (hash === '#diagram') {
-    return <DiagramCardApp />;
+  if (hash === '#onboarding') {
+    return (
+      <Suspense fallback={null}>
+        <OnboardingApp />
+      </Suspense>
+    );
   }
-  if (hash === '#panel') {
-    return <PanelApp />;
+  if (hash === '#diagram') {
+    return (
+      <Suspense fallback={null}>
+        <DiagramCardApp />
+      </Suspense>
+    );
+  }
+  if (hash.startsWith('#panel')) {
+    return (
+      <Suspense fallback={null}>
+        <PanelApp />
+      </Suspense>
+    );
+  }
+  if (hash === '#overlay') {
+    return (
+      <Suspense fallback={null}>
+        <ScreenOverlayApp />
+      </Suspense>
+    );
   }
   return <App />;
 }

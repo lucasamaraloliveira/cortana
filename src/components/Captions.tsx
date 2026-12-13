@@ -3,6 +3,8 @@ import type { CortanaState, TranscriptState } from '../types';
 interface CaptionsProps {
   state: CortanaState;
   visionEnabled: boolean;
+  showCaptions: boolean;
+  assistantName?: string;
   reconnecting: boolean;
   transcript: TranscriptState;
   errorMessage: string | null;
@@ -18,6 +20,8 @@ const STATUS_TEXT: Partial<Record<CortanaState, string>> = {
 export function Captions({
   state,
   visionEnabled,
+  showCaptions,
+  assistantName = 'Cortana',
   reconnecting,
   transcript,
   errorMessage,
@@ -28,12 +32,16 @@ export function Captions({
       <div
         role="status"
         aria-live="polite"
-        className="pointer-events-none mt-1.5 max-w-[310px] rounded-2xl border border-amber-400/35 bg-slate-950/88 px-3.5 py-2.5 text-xs leading-relaxed text-amber-100 shadow-2xl backdrop-blur-md"
+        className="pointer-events-none mb-1.5 max-w-[310px] rounded-2xl border border-amber-400/35 bg-slate-950/88 px-3.5 py-2.5 text-xs leading-relaxed text-amber-100 shadow-2xl backdrop-blur-md"
       >
         <p className="font-medium text-amber-300">Aviso</p>
         <p className="mt-0.5 text-slate-100">{errorMessage}</p>
       </div>
     );
+  }
+
+  if (!showCaptions) {
+    return null;
   }
 
   const hasUser = transcript.userText.trim().length > 0;
@@ -48,7 +56,7 @@ export function Captions({
     <div
       role="status"
       aria-live="polite"
-      className="pointer-events-none mt-1.5 max-w-[310px] w-full rounded-2xl border border-white/12 bg-slate-950/82 px-3.5 py-2.5 text-xs leading-relaxed text-slate-100 shadow-2xl backdrop-blur-md"
+      className="pointer-events-none mb-1.5 max-w-[310px] w-full rounded-2xl border border-white/12 bg-slate-950/82 px-3.5 py-2.5 text-xs leading-relaxed text-slate-100 shadow-2xl backdrop-blur-md"
     >
       {(statusLabel || visionEnabled || notice) && (
         <div className="mb-1 flex items-center justify-between gap-2 text-[11px] font-medium tracking-wide">
@@ -95,7 +103,7 @@ export function Captions({
 
       {hasAssistant && (
         <p className={`${hasUser ? 'mt-1' : ''} line-clamp-3 text-slate-50`}>
-          <span className="font-semibold text-violet-300">Cortana: </span>
+          <span className="font-semibold text-violet-300">{assistantName}: </span>
           {transcript.assistantText}
         </p>
       )}

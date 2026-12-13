@@ -11,12 +11,47 @@ export interface MemoryItem {
   createdAt: string;
 }
 
+export type BrasiliaGreeting = 'Bom dia' | 'Boa tarde' | 'Boa noite';
+
+export interface BrasiliaClockInfo {
+  timezone: 'America/Sao_Paulo';
+  iso: string;
+  dateKey: string;
+  dateBR: string;
+  timeHM: string;
+  timeHMS: string;
+  dateTimeBR: string;
+  weekday: string;
+  hour: number;
+  minute: number;
+  greeting: BrasiliaGreeting;
+}
+
+export interface MemorySearchMatch {
+  kind: 'memory' | 'conversation';
+  id: string;
+  role?: 'user' | 'assistant';
+  text: string;
+  brasiliaDateTime: string;
+  contextBefore?: string;
+  contextAfter?: string;
+}
+
+export interface MemorySearchResult {
+  ok: true;
+  query: string;
+  totalMemories: number;
+  totalHistoryItems: number;
+  matches: MemorySearchMatch[];
+}
+
 export interface HistoryItem {
   id: string;
   role: 'user' | 'assistant';
   text: string;
   sources?: SourceCitation[];
   timestamp: string;
+  brasiliaDateTime?: string;
 }
 
 export type ActionStatus =
@@ -44,6 +79,27 @@ export interface DiagramPayload {
   titulo: string;
   svg: string;
   legenda?: string;
+}
+
+export interface OverlayTargetRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  appName: string;
+  windowTitle: string;
+}
+
+export interface OverlayStatePayload {
+  mode: 'none' | 'watching' | 'acting';
+  watching: boolean;
+  acting: boolean;
+  fullScreenHighlight?: boolean;
+  assistantName?: string;
+  monitorLabel: string;
+  monitorResolution: string;
+  actionSummary?: string;
+  targetApp?: OverlayTargetRect | null;
 }
 
 export interface MarkdownDocItem {
@@ -83,9 +139,13 @@ export type OrbColorTheme = 'cyan' | 'violet' | 'emerald' | 'amber';
 export type OrbSizeOption = 'small' | 'medium' | 'large';
 
 export interface CortanaSettings {
+  assistantName: string;
+  userName: string;
   voiceName: string;
   orbColor: OrbColorTheme;
   orbSize: OrbSizeOption;
+  showCaptions: boolean;
+  onboardingCompleted: boolean;
 }
 
 export interface ClaudeCodeDonePayload {
@@ -128,14 +188,29 @@ export type TokenResponse =
       allKeysExhausted?: boolean;
     };
 
+export interface KeyUsageStats {
+  dateKey: string;
+  requestsToday: number;
+  liveSessionsToday: number;
+  computerUseCallsToday: number;
+  quotaHitsToday: number;
+  totalRequests: number;
+  lastUsedAt?: string;
+  dailyLimit?: number;
+}
+
 export interface ApiKeySummary {
   id: string;
   label: string;
   masked: string;
   source: 'env' | 'panel';
   status: 'active' | 'cooldown';
+  cooldownKind?: 'quota' | 'auth';
   cooldownUntil?: string;
   reason?: string;
+  isPreferred?: boolean;
+  isCurrentSession?: boolean;
+  usage?: KeyUsageStats;
 }
 
 export type ScreenCaptureResult =
@@ -146,10 +221,11 @@ export type ScreenCaptureResult =
     }
   | {
       ok: false;
+      erro?: string;
     };
 
 export interface CortanaBridge {
-  createToken: () => Promise<TokenResponse>;
+  createToken: (preferredKeyId?: string) => Promise<TokenResponse>;
   setIgnoreMouseEvents: (ignore: boolean) => void;
   dragStart: () => void;
   dragMove: (dx: number, dy: number) => void;
@@ -157,9 +233,12 @@ export interface CortanaBridge {
   quit: () => void;
   notifyReady: () => void;
   onToggleConversation: (callback: () => void) => () => void;
+  onActivateWithGreeting: (callback: (clock: BrasiliaClockInfo) => void) => () => void;
   onToggleVision: (callback: () => void) => () => void;
   onEmergencyStop: (callback: () => void) => () => void;
   captureScreen: () => Promise<ScreenCaptureResult>;
+  getBrasiliaTime: () => Promise<BrasiliaClockInfo>;
+  searchMemory: (query?: string, limit?: number) => Promise<MemorySearchResult>;
   getMemories: () => Promise<MemoryItem[]>;
   addMemory: (content: string) => Promise<MemoryItem>;
   deleteMemory: (id: string) => Promise<MemoryItem[]>;
@@ -206,6 +285,11 @@ export interface CortanaBridge {
   ackRoutine: (routineId: string) => void;
   getSettings: () => Promise<CortanaSettings>;
   updateSettings: (patch: Partial<CortanaSettings>) => Promise<CortanaSettings>;
+  completeOnboarding: (input: {
+    assistantName: string;
+    userName?: string;
+    voiceName: string;
+  }) => Promise<CortanaSettings>;
   onSettingsUpdated: (callback: (settings: CortanaSettings) => void) => () => void;
   startClaudeCode: (nomeProjeto: string, pedido: string) => Promise<Record<string, unknown>>;
   getClaudeCodeStatus: () => Promise<ClaudeCodeStatus>;
@@ -216,8 +300,11 @@ export interface CortanaBridge {
     label?: string,
   ) => Promise<{ ok: boolean; list: ApiKeySummary[]; erro?: string }>;
   removeApiKey: (id: string) => Promise<ApiKeySummary[]>;
+  setPreferredApiKey: (id: string) => Promise<ApiKeySummary[]>;
   resetKeyCooldowns: () => Promise<ApiKeySummary[]>;
-  reportKeyQuota: (keyId: string, reason: string) => Promise<void>;
+  setKeyDailyLimit: (keyId: string, limit: number | null) => Promise<ApiKeySummary[]>;
+  resetKeyUsage: (keyId?: string) => Promise<ApiKeySummary[]>;
+  reportKeyQuota: (keyId: string, reason: string, kind?: 'quota' | 'auth') => Promise<void>;
   onApiKeysUpdated: (callback: (items: ApiKeySummary[]) => void) => () => void;
   openCortanaChrome: (url?: string) => Promise<Record<string, unknown>>;
   chromeAbrir: (url: string) => Promise<Record<string, unknown>>;
@@ -236,9 +323,25 @@ export interface CortanaBridge {
     programa: string | undefined,
     tarefa: string,
   ) => Promise<Record<string, unknown>>;
+  analisarTela: (pergunta?: string) => Promise<Record<string, unknown>>;
+  controlarJanela: (
+    janela: string,
+    acao: 'minimizar' | 'maximizar' | 'restaurar' | 'focar',
+  ) => Promise<Record<string, unknown>>;
+  controlarMidia: (
+    acao: 'play_pause' | 'proxima' | 'anterior' | 'parar',
+  ) => Promise<Record<string, unknown>>;
+  ajustarVolume: (
+    acao: 'aumentar' | 'diminuir' | 'mutar',
+    passos?: number,
+  ) => Promise<Record<string, unknown>>;
+  lerClipboard: () => Promise<Record<string, unknown>>;
+  copiarClipboard: (texto: string) => Promise<Record<string, unknown>>;
+  minimizarTudo: () => Promise<Record<string, unknown>>;
   abrirPasta: (pasta: string) => Promise<Record<string, unknown>>;
   abrirNoNavegadorPadrao: (url: string, navegador?: string) => Promise<Record<string, unknown>>;
   abrirSolucao: (alvo: string) => Promise<Record<string, unknown>>;
+  pesquisarWeb: (consulta: string) => Promise<Record<string, unknown>>;
   salvarArquivoDesktop: (
     nomeArquivo: string,
     conteudo: string,
@@ -249,7 +352,16 @@ export interface CortanaBridge {
   showDiagram: (payload: DiagramPayload) => void;
   hideDiagram: () => void;
   onDiagramData: (callback: (payload: DiagramPayload) => void) => () => void;
-  openPanel: () => void;
+  setVisionState: (enabled: boolean, fullScreen?: boolean) => void;
+  onOverlayState: (callback: (payload: OverlayStatePayload) => void) => () => void;
+  openPanel: (
+    tab?: 'memories' | 'history' | 'actions' | 'skills' | 'notes' | 'routines' | 'settings',
+  ) => void;
+  onPanelTab: (
+    callback: (
+      tab: 'memories' | 'history' | 'actions' | 'skills' | 'notes' | 'routines' | 'settings',
+    ) => void,
+  ) => () => void;
 }
 
 declare global {

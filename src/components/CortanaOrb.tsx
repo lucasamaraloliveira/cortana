@@ -4,6 +4,7 @@ import type { CortanaState, OrbColorTheme, OrbSizeOption } from '../types';
 interface CortanaOrbProps {
   state: CortanaState;
   visionEnabled: boolean;
+  assistantName?: string;
   orbColor: OrbColorTheme;
   orbSize: OrbSizeOption;
   getInputLevel: () => number;
@@ -56,13 +57,20 @@ const SIZE_CONFIG: Record<OrbSizeOption, { cssSize: number; baseRadius: number }
   large: { cssSize: 192, baseRadius: 44 },
 };
 
-const STATE_LABELS: Record<CortanaState, string> = {
-  idle: 'Cortana parada. Clique para iniciar conversa por voz.',
-  connecting: 'Cortana conectando. Clique para cancelar.',
-  listening: 'Cortana ouvindo você. Clique para encerrar.',
-  speaking: 'Cortana falando. Fale para interromper ou clique para encerrar.',
-  error: 'Erro na Cortana. Clique para tentar novamente.',
-};
+function getStateLabel(state: CortanaState, name: string): string {
+  switch (state) {
+    case 'idle':
+      return `${name} parada. Clique para iniciar conversa por voz.`;
+    case 'connecting':
+      return `${name} conectando. Clique para cancelar.`;
+    case 'listening':
+      return `${name} ouvindo você. Clique para encerrar.`;
+    case 'speaking':
+      return `${name} falando. Fale para interromper ou clique para encerrar.`;
+    case 'error':
+      return `Erro em ${name}. Clique para tentar novamente.`;
+  }
+}
 
 function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
@@ -87,6 +95,7 @@ function rgbString(rgb: [number, number, number], alpha = 1): string {
 export function CortanaOrb({
   state,
   visionEnabled,
+  assistantName = 'Cortana',
   orbColor,
   orbSize,
   getInputLevel,
@@ -333,9 +342,10 @@ export function CortanaOrb({
     }
   };
 
+  const baseLabel = getStateLabel(state, assistantName);
   const label = visionEnabled
-    ? `${STATE_LABELS[state]} Visão de tela ativada.`
-    : STATE_LABELS[state];
+    ? `${baseLabel} Visão de tela ativada.`
+    : baseLabel;
 
   return (
     <canvas

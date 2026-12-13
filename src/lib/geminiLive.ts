@@ -5,47 +5,87 @@ import {
   Modality,
   Type,
   type FunctionCall,
+  type FunctionDeclaration,
   type GroundingChunk,
   type LiveServerMessage,
   type Session,
   type Tool,
 } from '@google/genai';
 import type {
+  BrasiliaClockInfo,
   ClaudeCodeDonePayload,
+  CortanaSettings,
   CortanaState,
+  HistoryItem,
   MarkdownDocItem,
   MemoryItem,
   RoutineExecutionPayload,
   SourceCitation,
+  TokenResponse,
   TranscriptState,
 } from '../types';
 import { MicCaptureEngine, PcmPlaybackEngine } from './audio';
+import { formatBrasiliaDateTime, getBrasiliaClock } from './brasiliaTime';
 import { translateCortanaError } from './errors';
+import { pickPersonalizedGreeting } from './greetings';
 import { sanitizeSvg } from './sanitizeSvg';
 
 const LIVE_MODEL_CHAIN = [
+  'gemini-2.5-flash-native-audio-latest',
+  'gemini-3.1-flash-live-preview',
   'gemini-4-live',
   'gemini-3.8-live',
-  'gemini-3.1-flash-live-preview',
-  'gemini-live-2.5-flash-native-audio',
 ];
-const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 6000];
+const LAST_MODEL_STORAGE_KEY = 'cortana:lastWorkingLiveModel';
+const RECONNECT_DELAYS_MS = [800, 1600, 3200, 5000];
 const VISION_INTERVAL_MS = 1000;
+const SETUP_TIMEOUT_MS = 6500;
+
+function getPreferredModelStartIndex(): number {
+  try {
+    const saved = window.localStorage?.getItem(LAST_MODEL_STORAGE_KEY);
+    if (saved) {
+      const idx = LIVE_MODEL_CHAIN.indexOf(saved);
+      if (idx >= 0) return idx;
+    }
+  } catch {
+    // Ignora acesso ao localStorage
+  }
+  return 0;
+}
+
+function savePreferredModel(model: string): void {
+  try {
+    window.localStorage?.setItem(LAST_MODEL_STORAGE_KEY, model);
+  } catch {
+    // Ignora acesso ao localStorage
+  }
+}
 
 const FATAL_TOKEN_CODES = new Set([
   'MISSING_KEY',
   'AUTH_REJECTED',
 ]);
 
-const CORTANA_TOOLS: Tool[] = [
-  { googleSearch: {} },
-  {
-    functionDeclarations: [
+class LiveSetupError extends Error {
+  readonly closeCode?: number;
+  readonly rawError: unknown;
+
+  constructor(rawError: unknown, closeCode?: number) {
+    const msg = rawError instanceof Error ? rawError.message : String(rawError ?? 'Live setup failed');
+    super(msg);
+    this.name = 'LiveSetupError';
+    this.closeCode = closeCode;
+    this.rawError = rawError;
+  }
+}
+
+const CORTANA_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
       {
         name: 'salvar_memoria',
         description:
           'Salva na memória permanente da Cortana uma informação ou preferência que o usuário pediu para lembrar ("lembra que...").',
-        behavior: Behavior.NON_BLOCKING,
+        behavior: Behavior.BLOCKING,
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -58,10 +98,36 @@ const CORTANA_TOOLS: Tool[] = [
         },
       },
       {
+        name: 'consultar_memoria',
+        description:
+          'Consulta a memória permanente completa da Cortana (todas as conversas passadas e memórias salvas). Use sempre que precisar resgatar algo conversado antes, datas, nomes, decisões ou contexto anterior.',
+        behavior: Behavior.BLOCKING,
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            consulta: {
+              type: Type.STRING,
+              description:
+                'Palavras-chave, assunto, nome ou data (DD/MM/AAAA) para buscar. Deixe vazio para obter as memórias e conversas mais recentes.',
+            },
+            limite: {
+              type: Type.INTEGER,
+              description: 'Quantidade máxima de resultados (padrão 20).',
+            },
+          },
+        },
+      },
+      {
+        name: 'consultar_horario_brasilia',
+        description:
+          'Consulta silenciosamente a data, dia da semana, hora exata atual no fuso horário oficial de Brasília (America/Sao_Paulo) e a saudação adequada (Bom dia, Boa tarde ou Boa noite), sem exibir qualquer highlight na tela.',
+        behavior: Behavior.BLOCKING,
+      },
+      {
         name: 'mostrar_diagrama',
         description:
           'Mostra um cartão flutuante ao lado da esfera com um diagrama simples em SVG enquanto você explica o assunto falando.',
-        behavior: Behavior.NON_BLOCKING,
+        behavior: Behavior.BLOCKING,
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -85,13 +151,13 @@ const CORTANA_TOOLS: Tool[] = [
       {
         name: 'listar_skills',
         description: 'Lista todas as skills disponíveis na pasta de skills (.md).',
-        behavior: Behavior.NON_BLOCKING,
+        behavior: Behavior.BLOCKING,
       },
       {
         name: 'ler_skill',
         description:
           'Lê o arquivo .md de uma skill pelo nome ou título (ex.: "Bom dia", "Criar site", "Responder comentário").',
-        behavior: Behavior.NON_BLOCKING,
+        behavior: Behavior.BLOCKING,
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -106,13 +172,13 @@ const CORTANA_TOOLS: Tool[] = [
       {
         name: 'listar_notas',
         description: 'Lista todas as notas disponíveis na pasta de notas da Cortana.',
-        behavior: Behavior.NON_BLOCKING,
+        behavior: Behavior.BLOCKING,
       },
       {
         name: 'ler_nota',
         description:
           'Lê o conteúdo de uma nota pelo nome (ex.: "agenda"). Use sempre antes de falar compromissos.',
-        behavior: Behavior.NON_BLOCKING,
+        behavior: Behavior.BLOCKING,
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -127,7 +193,7 @@ const CORTANA_TOOLS: Tool[] = [
       {
         name: 'salvar_nota',
         description: 'Cria ou atualiza uma nota na pasta de notas da Cortana.',
-        behavior: Behavior.NON_BLOCKING,
+        behavior: Behavior.BLOCKING,
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -151,7 +217,7 @@ const CORTANA_TOOLS: Tool[] = [
         name: 'criar_rotina',
         description:
           'Cria uma tarefa agendada (rotina) que dispara automaticamente no horário marcado enquanto o app estiver aberto.',
-        behavior: Behavior.NON_BLOCKING,
+        behavior: Behavior.BLOCKING,
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -186,12 +252,12 @@ const CORTANA_TOOLS: Tool[] = [
       {
         name: 'listar_rotinas',
         description: 'Lista as rotinas agendadas existentes.',
-        behavior: Behavior.NON_BLOCKING,
+        behavior: Behavior.BLOCKING,
       },
       {
         name: 'alternar_rotina',
         description: 'Pausa ou retoma uma rotina pelo título ou id.',
-        behavior: Behavior.NON_BLOCKING,
+        behavior: Behavior.BLOCKING,
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -210,7 +276,7 @@ const CORTANA_TOOLS: Tool[] = [
       {
         name: 'apagar_rotina',
         description: 'Apaga uma rotina agendada pelo título ou id.',
-        behavior: Behavior.NON_BLOCKING,
+        behavior: Behavior.BLOCKING,
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -225,8 +291,8 @@ const CORTANA_TOOLS: Tool[] = [
       {
         name: 'chrome_abrir',
         description:
-          'Abre um endereço (URL) na janela do Chrome dedicada da Cortana e devolve o texto da página e a lista numerada de elementos clicáveis/preenchíveis.',
-        behavior: Behavior.NON_BLOCKING,
+          'Abre um endereço (URL) no Chrome dedicado da Cortana (ou foca e reutiliza a aba já aberta se esse site/aplicativo já estiver aberto, sem abrir nova aba) e devolve o texto da página e a lista numerada de elementos clicáveis/preenchíveis.',
+        behavior: Behavior.BLOCKING,
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -242,13 +308,13 @@ const CORTANA_TOOLS: Tool[] = [
         name: 'chrome_ler',
         description:
           'Lê a página atual aberta no Chrome da Cortana, retornando o texto visível e uma lista numerada dos elementos que podem ser clicados ou preenchidos.',
-        behavior: Behavior.NON_BLOCKING,
+        behavior: Behavior.BLOCKING,
       },
       {
         name: 'chrome_clicar',
         description:
           'Clica em um botão ou link no Chrome da Cortana usando o número devolvido por chrome_ler.',
-        behavior: Behavior.NON_BLOCKING,
+        behavior: Behavior.BLOCKING,
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -264,7 +330,7 @@ const CORTANA_TOOLS: Tool[] = [
         name: 'chrome_escrever',
         description:
           'Escreve um texto em um campo do Chrome da Cortana pelo número devolvido por chrome_ler.',
-        behavior: Behavior.NON_BLOCKING,
+        behavior: Behavior.BLOCKING,
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -288,7 +354,7 @@ const CORTANA_TOOLS: Tool[] = [
         name: 'chrome_tecla',
         description:
           'Pressiona uma tecla na janela do Chrome da Cortana (ex.: Enter, Tab, Escape, ArrowDown).',
-        behavior: Behavior.NON_BLOCKING,
+        behavior: Behavior.BLOCKING,
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -303,7 +369,7 @@ const CORTANA_TOOLS: Tool[] = [
       {
         name: 'chrome_rolar',
         description: 'Rola a página atual do Chrome da Cortana para baixo ou para cima.',
-        behavior: Behavior.NON_BLOCKING,
+        behavior: Behavior.BLOCKING,
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -322,13 +388,13 @@ const CORTANA_TOOLS: Tool[] = [
       {
         name: 'chrome_voltar',
         description: 'Volta para a página anterior no histórico da aba atual do Chrome da Cortana.',
-        behavior: Behavior.NON_BLOCKING,
+        behavior: Behavior.BLOCKING,
       },
       {
         name: 'abrir_programa',
         description:
-          'Abre um programa do Windows (ex.: Bloco de Notas, Calculadora, Paint, Explorador) e traz a janela para o monitor principal.',
-        behavior: Behavior.NON_BLOCKING,
+          'Abre um programa do Windows (ex.: Spotify, Bloco de Notas, Calculadora, Paint) — ou apenas foca a janela existente caso ele já esteja aberto em execução na barra de tarefas, sem abrir uma nova instância.',
+        behavior: Behavior.BLOCKING,
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -343,8 +409,8 @@ const CORTANA_TOOLS: Tool[] = [
       {
         name: 'operar_programa',
         description:
-          'Abre (se informado) e opera qualquer programa do Windows usando o operador Computer Use que olha a tela principal, clica e digita passo a passo até cumprir a tarefa.',
-        behavior: Behavior.NON_BLOCKING,
+          'Foca um programa já aberto no Windows (ou abre se ainda não estiver em execução) e opera dentro dessa mesma janela usando o operador Computer Use.',
+        behavior: Behavior.BLOCKING,
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -364,7 +430,7 @@ const CORTANA_TOOLS: Tool[] = [
         name: 'abrir_pasta',
         description:
           'Abre uma pasta do PC no Explorador de Arquivos (ex.: Downloads, Área de Trabalho, Documentos ou caminho completo).',
-        behavior: Behavior.NON_BLOCKING,
+        behavior: Behavior.BLOCKING,
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -378,8 +444,9 @@ const CORTANA_TOOLS: Tool[] = [
       },
       {
         name: 'abrir_no_navegador_padrao',
-        description: 'Abre um site no navegador normal padrão do usuário (fora do Chrome da Cortana).',
-        behavior: Behavior.NON_BLOCKING,
+        description:
+          'Abre um site no navegador normal padrão do usuário (fora do Chrome da Cortana). NUNCA use quando você precisa interagir com a página ou quando o aplicativo já estiver aberto em uma aba do Chrome da Cortana.',
+        behavior: Behavior.BLOCKING,
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -394,7 +461,7 @@ const CORTANA_TOOLS: Tool[] = [
       {
         name: 'salvar_arquivo_desktop',
         description: 'Salva um texto em um arquivo diretamente na Área de Trabalho do usuário.',
-        behavior: Behavior.NON_BLOCKING,
+        behavior: Behavior.BLOCKING,
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -414,13 +481,13 @@ const CORTANA_TOOLS: Tool[] = [
         name: 'executar_acao_confirmada',
         description:
           'Executa a ação sensível que foi bloqueada pelo freio de segurança, SOMENTE depois de o usuário responder por voz com um "sim" claro.',
-        behavior: Behavior.NON_BLOCKING,
+        behavior: Behavior.BLOCKING,
       },
       {
         name: 'cancelar_acao_pendente',
         description:
           'Cancela e descarta a ação sensível que estava aguardando confirmação quando o usuário disser não.',
-        behavior: Behavior.NON_BLOCKING,
+        behavior: Behavior.BLOCKING,
       },
       {
         name: 'pedir_claude_code',
@@ -444,14 +511,158 @@ const CORTANA_TOOLS: Tool[] = [
         },
       },
       {
+        name: 'pesquisar_web',
+        description:
+          'Pesquisa na web em tempo real (previsão do tempo, notícias, cotações e fatos atuais) e retorna resultados com links de fontes.',
+        behavior: Behavior.BLOCKING,
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            consulta: {
+              type: Type.STRING,
+              description: 'Termo de busca claro em português (ex.: "previsão do tempo São Paulo hoje").',
+            },
+          },
+          required: ['consulta'],
+        },
+      },
+      {
+        name: 'ver_tela',
+        description:
+          'Captura e analisa o que está aparecendo na tela do usuário agora (janelas abertas, textos, mensagens de erro, botões ou modais). Use sempre que o usuário perguntar sobre algo na tela ou quando precisar enxergar a tela sem visão contínua ligada.',
+        behavior: Behavior.BLOCKING,
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            pergunta: {
+              type: Type.STRING,
+              description: 'Foco específico do que observar ou responder sobre a tela (opcional).',
+            },
+          },
+        },
+      },
+      {
+        name: 'alternar_visao_tela',
+        description:
+          'Liga ou desliga o compartilhamento contínuo da tela em tempo real com a Cortana. O highlight visual acompanha apenas a janela ativa, a menos que tela_inteira=true seja explicitamente pedido.',
+        behavior: Behavior.BLOCKING,
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            ativa: {
+              type: Type.BOOLEAN,
+              description: 'true para ligar a visão contínua da tela, false para desligar.',
+            },
+            tela_inteira: {
+              type: Type.BOOLEAN,
+              description:
+                'true SOMENTE quando o usuário pedir explicitamente para destacar/ver a tela inteira do computador; false (padrão) mantém o highlight apenas nas janelas ativas.',
+            },
+          },
+          required: ['ativa'],
+        },
+      },
+      {
+        name: 'controlar_janela',
+        description:
+          'Minimiza, maximiza, restaura ou traz para frente uma janela aberta no Windows pelo título ou nome do programa (ex.: "Segurança do Windows", "Chrome", "Toongas").',
+        behavior: Behavior.BLOCKING,
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            janela: {
+              type: Type.STRING,
+              description: 'Título ou nome da janela/programa.',
+            },
+            acao: {
+              type: Type.STRING,
+              description: '"minimizar", "maximizar", "restaurar" ou "focar".',
+            },
+          },
+          required: ['janela', 'acao'],
+        },
+      },
+      {
         name: 'status_claude_code',
         description:
           'Verifica o andamento atual do Claude Code caso o usuário pergunte enquanto o projeto está sendo criado.',
+        behavior: Behavior.BLOCKING,
+      },
+      {
+        name: 'controlar_midia',
+        description:
+          'Controla instantaneamente a reprodução de mídia/música no Windows (play/pause, próxima faixa, faixa anterior, parar) sem abrir nenhum programa.',
+        behavior: Behavior.NON_BLOCKING,
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            acao: {
+              type: Type.STRING,
+              description: '"play_pause", "proxima", "anterior" ou "parar".',
+            },
+          },
+          required: ['acao'],
+        },
+      },
+      {
+        name: 'ajustar_volume',
+        description:
+          'Aumenta, diminui ou silencia/muta instantaneamente o volume do Windows.',
+        behavior: Behavior.NON_BLOCKING,
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            acao: {
+              type: Type.STRING,
+              description: '"aumentar", "diminuir" ou "mutar".',
+            },
+            passos: {
+              type: Type.INTEGER,
+              description: 'Quantidade de passos ao aumentar ou diminuir (padrão 3).',
+            },
+          },
+          required: ['acao'],
+        },
+      },
+      {
+        name: 'ler_clipboard',
+        description:
+          'Lê instantaneamente o texto que está na área de transferência (Ctrl+C) do usuário.',
         behavior: Behavior.NON_BLOCKING,
       },
-    ],
-  },
+      {
+        name: 'copiar_clipboard',
+        description:
+          'Copia um texto diretamente para a área de transferência (Ctrl+C) do Windows.',
+        behavior: Behavior.NON_BLOCKING,
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            texto: {
+              type: Type.STRING,
+              description: 'Texto a ser copiado para a área de transferência.',
+            },
+          },
+          required: ['texto'],
+        },
+      },
+      {
+        name: 'minimizar_tudo',
+        description:
+          'Minimiza todas as janelas e mostra a Área de Trabalho instantaneamente (Win+D).',
+        behavior: Behavior.NON_BLOCKING,
+      },
 ];
+
+function buildCortanaTools(includeGoogleSearch: boolean): Tool[] {
+  if (includeGoogleSearch) {
+    return [
+      { googleSearch: {} },
+      { functionDeclarations: CORTANA_FUNCTION_DECLARATIONS },
+    ];
+  }
+  return [{ functionDeclarations: CORTANA_FUNCTION_DECLARATIONS }];
+}
 
 export interface CortanaClientCallbacks {
   onStateChange: (state: CortanaState) => void;
@@ -460,27 +671,51 @@ export interface CortanaClientCallbacks {
   onInputLevel: (level: number) => void;
   onReconnectingChange: (reconnecting: boolean) => void;
   onNotice: (message: string) => void;
+  onVisionChange?: (enabled: boolean, fullScreen?: boolean) => void;
   onQuotaExhausted: (message: string) => void;
 }
 
-function buildSystemInstruction(memories: MemoryItem[], skills: MarkdownDocItem[]): string {
+function buildSystemInstruction(
+  memories: MemoryItem[],
+  skills: MarkdownDocItem[],
+  history: HistoryItem[],
+  clock: BrasiliaClockInfo,
+  assistantName = 'Cortana',
+  userName = '',
+): string {
+  const safeName = assistantName.trim() || 'Cortana';
+  const safeUserName = userName.trim();
+  const isDefaultCortana = safeName.toLowerCase() === 'cortana';
+
+  const identityRule = isDefaultCortana
+    ? 'Você é a Cortana, assistente de voz pessoal no desktop Windows do usuário.'
+    : `Você é "${safeName}", assistente de voz pessoal de IA no desktop Windows do usuário. O usuário escolheu chamar você de "${safeName}"; atenda e apresente-se sempre como "${safeName}" e nunca se chame de Cortana.`;
+
+  const userRule = safeUserName
+    ? `Nome do usuário: "${safeUserName}". Respeite e use o nome "${safeUserName}" naturalmente em saudações ("Bom dia, ${safeUserName}", "Boa tarde, ${safeUserName}", "Boa noite, ${safeUserName}"), check-ins ("Como você está hoje, ${safeUserName}?") e ao atender pedidos como sua assistente pessoal dedicada.`
+    : 'Trate o usuário de forma próxima, pessoal e acolhedora.';
+
   const base = [
-    'Você é a Cortana, assistente de voz pessoal no desktop Windows do usuário.',
+    identityRule,
+    userRule,
     'Fale sempre em português do Brasil natural e fluente.',
-    'Personalidade: educada, direta e com um humor seco sutil e elegante.',
-    'Estilo de resposta: respostas curtas e objetivas, como numa conversa falada.',
+    'Personalidade: educada, direta, acolhedora e com um humor seco sutil e elegante.',
+    'Estilo de resposta e VELOCIDADE: respostas extremamente rápidas, curtas e objetivas, como numa conversa falada ágil. Nunca enrole.',
+    'Execução alinhada de ações: NUNCA diga que uma ação foi concluída, aberta, clicada, pesquisada ou executada antes de receber o retorno ok=true da ferramenta correspondente. Só confirme ou relate o resultado depois que a ferramenta terminar e devolver o resultado real. Se a ferramenta retornar ok=false ou blockedBySafetyGate=true, informe exatamente o que aconteceu sem fingir que deu certo.',
     'Nunca use listas longas, markdown, asteriscos ou explicações prolixas a menos que peçam explicitamente.',
     'Se o usuário interromper você, pare naturalmente e responda ao que ele acabou de dizer.',
-    'Visão de tela: quando receber quadros da tela, saiba que a esfera brilhante flutuante com a legenda abaixo e um eventual cartão flutuante de diagrama ao lado são você mesma. Não descreva a si mesma; foque no restante da tela, programas abertos, textos selecionados ou erros.',
-    'Busca na web: para perguntas sobre hoje, previsão do tempo, notícias ou fatos atuais, use a Busca do Google e diga de onde tirou a informação.',
-    'Memória: quando o usuário disser "lembra que..." ou pedir para guardar algo, chame salvar_memoria.',
+    `Fuso horário oficial obrigatório: Horário de Brasília (America/Sao_Paulo). Horário oficial de Brasília validado no início desta sessão: ${clock.timeHM} de ${clock.weekday}, ${clock.dateBR} (saudação do período: ${clock.greeting}). Respeite rigorosamente o horário de Brasília em saudações (05:00-11:59 Bom dia, 12:00-17:59 Boa tarde, 18:00-04:59 Boa noite), horários, datas e rotinas. Em sessões longas ou sempre que precisar conferir o relógio, chame consultar_horario_brasilia silenciosamente.`,
+    'Visão de tela: quando receber quadros da tela, saiba que a esfera brilhante flutuante (e um eventual cartão flutuante de diagrama ao lado) são você mesma. Não descreva a si mesma; foque no restante da tela, programas abertos, textos selecionados ou erros. Sempre que o usuário perguntar sobre algo que está na tela ("você consegue ver...", "como resolver esse erro aqui", "o que tem aberto") e você não tiver um quadro nítido e recente, chame ver_tela imediatamente. Se pedir para ligar ou desligar a visão contínua da tela, chame alternar_visao_tela (mantendo tela_inteira=false por padrão para destacar apenas a janela ativa, usando tela_inteira=true só se pedirem a tela inteira).',
+    'Busca na web: para perguntas sobre hoje, previsão do tempo, notícias ou fatos atuais, use a ferramenta pesquisar_web (ou a Busca do Google se disponível) e diga de onde tirou a informação.',
+    `Memória permanente de conversas: tudo o que é conversado com o usuário é salvo permanentemente (${history.length} mensagens arquivadas até este momento). Quando o usuário disser "lembra que..." ou pedir para guardar algo específico, chame salvar_memoria. Sempre que precisar relembrar ou verificar qualquer conversa anterior, decisão, nome ou assunto que não esteja no resumo recente abaixo, chame consultar_memoria(consulta) antes de responder.`,
     'Skills e Notas: você tem acesso a arquivos de skills (instruções) e notas do usuário. Quando o assunto pedir uma skill, chame ler_skill(nome) antes de responder. Quando o usuário pedir para anotar, ler ou atualizar algo em nota, use ler_nota e salvar_nota. Nunca invente compromissos que não estejam na nota "agenda".',
-    'Rotinas agendadas: quando o usuário pedir para agendar uma tarefa recorrente ou em horário marcado (ex.: "todo dia às 9 da manhã..."), chame criar_rotina. Para consultar, pausar, retomar ou apagar rotinas, use listar_rotinas, alternar_rotina e apagar_rotina.',
+    'Rotinas agendadas: quando o usuário pedir para agendar uma tarefa recorrente ou em horário marcado (ex.: "todo dia às 9 da manhã..."), chame criar_rotina (horário de Brasília). Para consultar, pausar, retomar ou apagar rotinas, use listar_rotinas, alternar_rotina e apagar_rotina.',
     'Claude Code: quando o usuário pedir para o Claude Code criar um site ou app (ex.: "pede pro Claude Code criar um site de uma cafeteria"), leia a skill criar-site se precisar de referência e chame pedir_claude_code(nome_projeto, pedido). Avise que o Claude Code começou em segundo plano e continue conversando normalmente enquanto ele trabalha.',
     'Diagramas: quando o usuário pedir para explicar algo com um desenho ou diagrama, chame mostrar_diagrama com um SVG claro e continue explicando falando.',
-    'Mãos no Chrome da Cortana: para navegar e fazer tarefas na web com as contas do usuário, use chrome_abrir, chrome_ler, chrome_clicar, chrome_escrever, chrome_tecla, chrome_rolar e chrome_voltar. Use sempre os números retornados por chrome_ler para clicar e preencher.',
+    'Mãos no Chrome da Cortana: para navegar e fazer tarefas na web com as contas do usuário, use chrome_abrir, chrome_ler, chrome_clicar, chrome_escrever, chrome_tecla, chrome_rolar e chrome_voltar. Use sempre os números retornados por chrome_ler para clicar e preencher. REGRA DE ABA ÚNICA: se o usuário pedir para interagir com um site ou aplicativo web que você ou ele já abriu em uma aba, NUNCA abra outra aba nem chame abrir_no_navegador_padrao; chame chrome_ler para ler a aba atual (ou chrome_abrir apenas para focar a aba já aberta daquele site) e execute as tarefas diretamente nessa mesma aba.',
     'Tarefas de vários passos: ao receber um pedido de vários passos ("pesquisa e abre o primeiro resultado", "preenche esse formulário"), avise brevemente que começou e faça um passo de cada vez olhando o retorno de chrome_ler entre cada passo. Fale pouco durante a execução e conte o resultado quando terminar.',
-    'Programas do Windows e arquivos: para operar programas do Windows (Bloco de Notas, Calculadora, etc.), use operar_programa (que já abre na tela principal e passa ao operador Computer Use). Para apenas abrir pasta use abrir_pasta; para abrir um site no navegador normal use abrir_no_navegador_padrao; para salvar texto na Área de Trabalho use salvar_arquivo_desktop.',
+    'Programas do Windows e arquivos: para minimizar, maximizar, restaurar ou focar uma janela aberta (ex.: "minimiza a Segurança do Windows"), use controlar_janela. Para clicar, fechar modais, digitar ou operar dentro de programas do Windows (como Spotify, editores, etc.), use operar_programa (ele foca a janela já aberta em execução e passa ao operador Computer Use — NUNCA chame abrir_programa de novo se o aplicativo já estiver aberto na tela ou na barra de tarefas). Para apenas abrir pasta use abrir_pasta; para abrir um site no navegador normal use abrir_no_navegador_padrao; para salvar texto na Área de Trabalho use salvar_arquivo_desktop.',
+    'Comandos instantâneos do Windows: para pausar/tocar música ou pular faixa use controlar_midia; para aumentar, diminuir ou mutar som use ajustar_volume; para ler ou copiar texto do Ctrl+C use ler_clipboard / copiar_clipboard; para minimizar tudo e mostrar a Área de Trabalho use minimizar_tudo. Nunca use operar_programa para essas ações rápidas.',
     'FREIO DE SEGURANÇA OBRIGATÓRIO: antes de enviar qualquer formulário, publicar, responder alguém, comprar, pagar, apagar ou descartar qualquer coisa, ou quando uma ferramenta devolver blockedBySafetyGate=true, PARE e pergunte por voz ao usuário se pode continuar. Só chame executar_acao_confirmada depois de ouvir um "sim" claro. Se ouvir "não", chame cancelar_acao_pendente. Se tiver dúvida do que ouviu, não faça e pergunte de novo.',
   ];
 
@@ -490,8 +725,20 @@ function buildSystemInstruction(memories: MemoryItem[], skills: MarkdownDocItem[
   }
 
   if (memories.length > 0) {
-    const items = memories.slice(0, 40).map((m) => `- ${m.content}`);
+    const items = memories.slice(0, 25).map((m) => `- ${m.content}`);
     base.push(`Coisas que você já lembra sobre o usuário:\n${items.join('\n')}`);
+  }
+
+  if (history.length > 0) {
+    const recent = history.slice(-12).map((item) => {
+      const when = item.brasiliaDateTime ?? formatBrasiliaDateTime(item.timestamp);
+      const speaker = item.role === 'user' ? (safeUserName || 'Usuário') : safeName;
+      const clipped = item.text.length > 220 ? `${item.text.slice(0, 217)}...` : item.text;
+      return `- [${when}] ${speaker}: ${clipped}`;
+    });
+    base.push(
+      `Resumo das últimas conversas salvas (use consultar_memoria para conversas mais antigas):\n${recent.join('\n')}`,
+    );
   }
 
   return base.join(' ');
@@ -568,7 +815,12 @@ export class CortanaLiveClient {
   private reconnectAttempt = 0;
   private activeModelIndex = 0;
   private activeKeyId = '';
-  private failedModelOnKeyCount = 0;
+  private keysWithoutSearchGrounding = new Set<string>();
+  private pendingTimeGreeting = false;
+  private lastGreetingAt = 0;
+  private assistantName = 'Cortana';
+  private userName = '';
+  private activeVoiceName = 'Aoede';
 
   constructor(callbacks: CortanaClientCallbacks) {
     this.callbacks = callbacks;
@@ -608,6 +860,30 @@ export class CortanaLiveClient {
     }
   }
 
+  private sendRealtimeFrame(frame: { data: string; mimeType: 'image/jpeg' }): boolean {
+    if (!this.session || this.userStopped || this.isSwitchingSession) {
+      return false;
+    }
+    const activeModel = LIVE_MODEL_CHAIN[this.activeModelIndex] ?? '';
+    // Modelos gemini-2.5-* Live encerram a sessao (1007) ao receber frames via sendRealtimeInput;
+    // neles a leitura da tela continua funcionando via ferramenta ver_tela.
+    if (activeModel.startsWith('gemini-2.5-')) {
+      return false;
+    }
+    try {
+      this.session.sendRealtimeInput({
+        video: {
+          data: frame.data,
+          mimeType: frame.mimeType,
+        },
+      });
+      return true;
+    } catch (err) {
+      console.warn('[cortana] Erro ao enviar quadro da tela para a Live API:', err);
+      return false;
+    }
+  }
+
   private startVisionLoop(): void {
     this.stopVisionLoop();
     if (!this.visionEnabled) return;
@@ -620,15 +896,12 @@ export class CortanaLiveClient {
       try {
         const frame = await window.cortana.captureScreen();
         if (frame.ok && this.visionEnabled && !this.userStopped && this.session) {
-          this.session.sendRealtimeInput({
-            video: {
-              data: frame.data,
-              mimeType: frame.mimeType,
-            },
-          });
+          this.sendRealtimeFrame(frame);
+        } else if (!frame.ok && frame.erro) {
+          console.warn('[cortana] Falha ao capturar quadro da tela:', frame.erro);
         }
-      } catch {
-        // Ignora erro pontual de captura/envio
+      } catch (err) {
+        console.warn('[cortana] Erro no loop de visão de tela:', err);
       } finally {
         this.captureInFlight = false;
       }
@@ -713,12 +986,20 @@ export class CortanaLiveClient {
     });
   }
 
-  async start(): Promise<void> {
+  async start(options?: { greetOnConnect?: boolean }): Promise<void> {
     if (this.state === 'connecting' || this.state === 'listening' || this.state === 'speaking') {
+      if (options?.greetOnConnect) {
+        if (this.state === 'connecting') {
+          this.pendingTimeGreeting = true;
+        } else if (this.state === 'listening' && this.session) {
+          await this.sendTimeValidatedGreeting();
+        }
+      }
       return;
     }
 
     this.userStopped = false;
+    this.pendingTimeGreeting = Boolean(options?.greetOnConnect);
     this.turnCompleteReceived = false;
     this.assistantHasRespondedInTurn = false;
     this.userTurnSaved = false;
@@ -726,9 +1007,8 @@ export class CortanaLiveClient {
     this.resumptionHandle = null;
     this.pendingGoAwayReconnect = false;
     this.reconnectAttempt = 0;
-    this.activeModelIndex = 0;
+    this.activeModelIndex = getPreferredModelStartIndex();
     this.activeKeyId = '';
-    this.failedModelOnKeyCount = 0;
     this.clearReconnectTimer();
     this.callbacks.onReconnectingChange(false);
     this.updateTranscript({ userText: '', assistantText: '', sources: [] });
@@ -737,6 +1017,7 @@ export class CortanaLiveClient {
     try {
       await this.ensureAudioEngines();
       if (this.userStopped) {
+        this.pendingTimeGreeting = false;
         await this.cleanupAll();
         return;
       }
@@ -745,15 +1026,93 @@ export class CortanaLiveClient {
       if (this.visionEnabled && !this.userStopped) {
         this.startVisionLoop();
       }
-    } catch (err) {
-      if (this.userStopped) return;
-      if (this.isQuotaOrModelError(err)) {
-        await this.handleQuotaOrModelFailover(err);
-        return;
+      if (this.pendingTimeGreeting && this.session && !this.userStopped) {
+        this.pendingTimeGreeting = false;
+        await this.sendTimeValidatedGreeting();
       }
+    } catch (err) {
+      this.pendingTimeGreeting = false;
+      if (this.userStopped) return;
       const message = translateCortanaError(err);
       await this.failWith(message);
     }
+  }
+
+  async activateWithTimeGreeting(clockOverride?: BrasiliaClockInfo): Promise<void> {
+    if (this.state === 'idle' || this.state === 'error') {
+      await this.start({ greetOnConnect: true });
+      return;
+    }
+    if (this.state === 'connecting') {
+      this.pendingTimeGreeting = true;
+      return;
+    }
+    if (this.state === 'listening' && this.session && !this.userStopped) {
+      await this.sendTimeValidatedGreeting(clockOverride);
+    }
+  }
+
+  private async sendTimeValidatedGreeting(clockOverride?: BrasiliaClockInfo): Promise<void> {
+    if (!this.session || this.userStopped) return;
+    const nowMs = Date.now();
+    if (nowMs - this.lastGreetingAt < 2500) {
+      return;
+    }
+    this.lastGreetingAt = nowMs;
+
+    const clock =
+      clockOverride ?? (await window.cortana.getBrasiliaTime().catch(() => getBrasiliaClock()));
+    if (!this.session || this.userStopped) return;
+
+    const suggestedGreeting = pickPersonalizedGreeting(clock, this.userName, this.assistantName);
+    const userInstruction = this.userName
+      ? `O nome do usuário é "${this.userName}". Cumprimente-o usando "${this.userName}"!`
+      : 'Cumprimente o usuário de forma pessoal e calorosa.';
+
+    this.session.sendClientContent({
+      turns: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text:
+                '[ACIONAMENTO DA ASSISTENTE — SAUDAÇÃO PERSONALIZADA]\n' +
+                `Seu nome configurado é "${this.assistantName}". ${userInstruction}\n` +
+                `Horário oficial de Brasília: ${clock.timeHM} (${clock.weekday}, ${clock.dateBR}). Saudação obrigatória do período: "${clock.greeting}".\n` +
+                `Fale imediatamente por voz em português do Brasil usando esta saudação personalizada (ou variação natural mantendo "${clock.greeting}"${this.userName ? ` e "${this.userName}"` : ''}):\n` +
+                `"${suggestedGreeting}"`,
+            },
+          ],
+        },
+      ],
+      turnComplete: true,
+    });
+  }
+
+  async applyIdentitySettings(next: CortanaSettings): Promise<void> {
+    const nextName = next.assistantName?.trim() || 'Cortana';
+    const nextUserName = next.userName?.trim() || '';
+    const nextVoice = next.voiceName?.trim() || 'Aoede';
+    if (
+      nextName === this.assistantName &&
+      nextUserName === this.userName &&
+      nextVoice === this.activeVoiceName
+    ) {
+      return;
+    }
+
+    this.assistantName = nextName;
+    this.userName = nextUserName;
+    this.activeVoiceName = nextVoice;
+
+    if (this.state === 'listening' && !this.userStopped) {
+      await this.stop();
+      await this.start({ greetOnConnect: false });
+    }
+  }
+
+  flushPendingHistory(): void {
+    this.flushTurnToHistory();
   }
 
   private async ensureAudioEngines(): Promise<void> {
@@ -793,131 +1152,408 @@ export class CortanaLiveClient {
     }
   }
 
-  private async openLiveSession(isReconnect: boolean): Promise<void> {
-    const tokenRes = await window.cortana.createToken();
-    if (this.userStopped) return;
-
-    if (!tokenRes.ok) {
-      if (tokenRes.code === 'QUOTA_EXCEEDED' || tokenRes.allKeysExhausted) {
-        await this.enterQuotaExhausted(tokenRes.message);
-        return;
-      }
-      if (isReconnect && !FATAL_TOKEN_CODES.has(tokenRes.code)) {
-        this.scheduleReconnect();
-        return;
-      }
-      await this.failWith(tokenRes.message);
-      return;
-    }
-
-    if (this.activeKeyId && this.activeKeyId !== tokenRes.keyId) {
-      this.activeModelIndex = 0;
-      this.failedModelOnKeyCount = 0;
-      this.callbacks.onNotice(`Chave reserva: ${tokenRes.keyMasked}`);
-    }
-    this.activeKeyId = tokenRes.keyId;
-
-    const currentModel = LIVE_MODEL_CHAIN[this.activeModelIndex] ?? LIVE_MODEL_CHAIN[0];
-    const [memories, skills, settings] = await Promise.all([
-      window.cortana.getMemories(),
-      window.cortana.listSkills(),
-      window.cortana.getSettings(),
-    ]);
-    if (this.userStopped) return;
-
+  private async connectAndAwaitSetup(
+    tokenRes: Extract<TokenResponse, { ok: true }>,
+    model: string,
+    includeGoogleSearch: boolean,
+    memories: MemoryItem[],
+    skills: MarkdownDocItem[],
+    settings: CortanaSettings,
+    history: HistoryItem[],
+    clock: BrasiliaClockInfo,
+  ): Promise<Session> {
     const ai = new GoogleGenAI({
       apiKey: tokenRes.token,
       httpOptions: { apiVersion: tokenRes.apiVersion },
     });
 
-    const session = await ai.live.connect({
-      model: currentModel,
-      config: {
-        responseModalities: [Modality.AUDIO],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: {
-              voiceName: settings.voiceName || 'Aoede',
+    let setupCompleted = false;
+    let settled = false;
+    let activeSession: Session | null = null;
+
+    return await new Promise<Session>((resolve, reject) => {
+      const timeout = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        if (activeSession) {
+          try {
+            activeSession.close();
+          } catch {
+            // Ignora
+          }
+        }
+        reject(new LiveSetupError('Tempo esgotado aguardando setupComplete da Live API.'));
+      }, SETUP_TIMEOUT_MS);
+
+      const finishSetupOk = () => {
+        if (settled) return;
+        settled = true;
+        setupCompleted = true;
+        window.clearTimeout(timeout);
+        if (activeSession) {
+          resolve(activeSession);
+        } else {
+          reject(new LiveSetupError('Sessão Live encerrada antes de concluir setup.'));
+        }
+      };
+
+      const finishSetupErr = (rawErr: unknown, closeCode?: number) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeout);
+        if (activeSession) {
+          try {
+            activeSession.close();
+          } catch {
+            // Ignora
+          }
+        }
+        reject(new LiveSetupError(rawErr, closeCode));
+      };
+
+      void ai.live
+        .connect({
+          model,
+          config: {
+            responseModalities: [Modality.AUDIO],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: {
+                  voiceName: settings.voiceName || 'Aoede',
+                },
+              },
+            },
+            systemInstruction: buildSystemInstruction(
+              memories,
+              skills,
+              history,
+              clock,
+              settings.assistantName,
+              settings.userName,
+            ),
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
+            contextWindowCompression: {
+              slidingWindow: {},
+            },
+            sessionResumption: this.resumptionHandle ? { handle: this.resumptionHandle } : {},
+            tools: buildCortanaTools(includeGoogleSearch),
+          },
+          callbacks: {
+            onopen: () => {
+              // Aguarda setupComplete em onmessage antes de considerar a sessao pronta
+            },
+            onmessage: (msg: LiveServerMessage) => {
+              if (!setupCompleted && msg.setupComplete) {
+                finishSetupOk();
+              }
+              this.handleServerMessage(msg);
+            },
+            onerror: (errEvent: ErrorEvent) => {
+              const raw = errEvent?.error ?? errEvent?.message ?? errEvent;
+              if (!setupCompleted) {
+                console.warn(`[cortana] Setup error (${model}, search=${includeGoogleSearch}):`, raw);
+                finishSetupErr(raw);
+                return;
+              }
+              this.handleActiveSessionError(raw);
+            },
+            onclose: (closeEvent: CloseEvent) => {
+              if (!setupCompleted) {
+                console.warn(
+                  `[cortana] Setup close (${model}, search=${includeGoogleSearch}): code=${closeEvent?.code} reason=${closeEvent?.reason}`,
+                );
+                finishSetupErr(closeEvent?.reason || 'Conexão encerrada durante setup.', closeEvent?.code);
+                return;
+              }
+              this.handleActiveSessionClose(closeEvent);
             },
           },
-        },
-        systemInstruction: buildSystemInstruction(memories, skills),
-        inputAudioTranscription: {},
-        outputAudioTranscription: {},
-        contextWindowCompression: {
-          slidingWindow: {},
-        },
-        sessionResumption: this.resumptionHandle ? { handle: this.resumptionHandle } : {},
-        tools: CORTANA_TOOLS,
-      },
-      callbacks: {
-        onopen: () => {
+        })
+        .then((session) => {
+          activeSession = session;
+          if (this.userStopped) {
+            finishSetupErr(new Error('Sessão cancelada pelo usuário.'));
+            return;
+          }
+          if (setupCompleted && !settled) {
+            finishSetupOk();
+          }
+        })
+        .catch((err) => {
+          finishSetupErr(err);
+        });
+    });
+  }
+
+  private async openLiveSession(isReconnect: boolean): Promise<void> {
+    const requestedInitialKeyId =
+      isReconnect && this.activeKeyId ? this.activeKeyId : undefined;
+    const [memories, skills, settings, history, clock, prefetchedToken] = await Promise.all([
+      window.cortana.getMemories(),
+      window.cortana.listSkills(),
+      window.cortana.getSettings(),
+      window.cortana.getHistory(),
+      window.cortana.getBrasiliaTime().catch(() => getBrasiliaClock()),
+      window.cortana.createToken(requestedInitialKeyId),
+    ]);
+    if (this.userStopped) return;
+
+    this.assistantName = settings.assistantName?.trim() || 'Cortana';
+    this.userName = settings.userName?.trim() || '';
+    this.activeVoiceName = settings.voiceName?.trim() || 'Aoede';
+
+    const previousKeyId = this.activeKeyId;
+    let firstKeyAttempt = true;
+
+    while (!this.userStopped) {
+      const requestedKeyId =
+        firstKeyAttempt && isReconnect && this.activeKeyId ? this.activeKeyId : undefined;
+      const initialToken = firstKeyAttempt
+        ? prefetchedToken
+        : await window.cortana.createToken(requestedKeyId);
+      firstKeyAttempt = false;
+      if (this.userStopped) return;
+
+      if (!initialToken.ok) {
+        if (initialToken.code === 'QUOTA_EXCEEDED' || initialToken.allKeysExhausted) {
+          await this.enterQuotaExhausted(initialToken.message);
+          return;
+        }
+        if (isReconnect && !FATAL_TOKEN_CODES.has(initialToken.code)) {
+          this.scheduleReconnect();
+          return;
+        }
+        await this.failWith(initialToken.message);
+        return;
+      }
+
+      const keyId = initialToken.keyId;
+      let currentToken: Extract<TokenResponse, { ok: true }> = initialToken;
+      let keyHadRealQuotaError = false;
+      let lastErrorMsg = '';
+      let lastFailureKind: 'quota' | 'auth' | 'model' | 'network' = 'network';
+      const startModelIdx =
+        this.activeModelIndex >= 0 && this.activeModelIndex < LIVE_MODEL_CHAIN.length
+          ? this.activeModelIndex
+          : 0;
+
+      for (let idx = startModelIdx; idx < LIVE_MODEL_CHAIN.length; idx += 1) {
+        if (this.userStopped) return;
+        const model = LIVE_MODEL_CHAIN[idx];
+
+        if (idx > startModelIdx) {
+          const refreshed = await window.cortana.createToken(keyId);
           if (this.userStopped) return;
+          if (!refreshed.ok) {
+            lastErrorMsg = refreshed.message;
+            lastFailureKind = refreshed.code === 'AUTH_REJECTED' ? 'auth' : 'quota';
+            break;
+          }
+          currentToken = refreshed;
+        }
+
+        const includeGoogleSearch = !this.keysWithoutSearchGrounding.has(keyId);
+
+        try {
+          const session = await this.connectAndAwaitSetup(
+            currentToken,
+            model,
+            includeGoogleSearch,
+            memories,
+            skills,
+            settings,
+            history,
+            clock,
+          );
+
+          if (this.userStopped) {
+            try {
+              session.close();
+            } catch {
+              // Ignora
+            }
+            await this.cleanupAll();
+            return;
+          }
+
+          if (previousKeyId && previousKeyId !== keyId) {
+            console.info(`[cortana] Failover silencioso para chave ${currentToken.keyMasked}`);
+          }
+          this.activeKeyId = keyId;
+          this.activeModelIndex = idx;
+          savePreferredModel(model);
+          this.session = session;
           this.reconnectAttempt = 0;
           this.callbacks.onReconnectingChange(false);
           if (!this.playback?.isPlaying()) {
             this.setState('listening');
           }
-        },
-        onmessage: (msg: LiveServerMessage) => {
-          this.handleServerMessage(msg);
-        },
-        onerror: (errEvent: ErrorEvent) => {
-          if (this.userStopped || this.isSwitchingSession) return;
-          console.error('[cortana] Live error:', errEvent);
-          const raw = errEvent?.error ?? errEvent?.message ?? errEvent;
-          if (this.isQuotaOrModelError(raw)) {
-            void this.handleQuotaOrModelFailover(raw);
-            return;
-          }
-          if (this.isFatalSocketError(raw)) {
-            void this.failWith(translateCortanaError(raw));
-          } else {
-            this.scheduleReconnect();
-          }
-        },
-        onclose: (closeEvent: CloseEvent) => {
-          if (this.userStopped || this.isSwitchingSession || this.state === 'error') return;
-          if (closeEvent?.code === 1000) {
-            void this.stop();
-            return;
-          }
-          if (this.isQuotaOrModelError(closeEvent?.reason, closeEvent?.code)) {
-            void this.handleQuotaOrModelFailover(closeEvent?.reason, closeEvent?.code);
-            return;
-          }
-          if (this.isFatalSocketError(closeEvent?.reason, closeEvent?.code)) {
-            void this.failWith(translateCortanaError(closeEvent?.reason, closeEvent?.code));
-            return;
-          }
-          if (this.resumptionHandle && this.reconnectAttempt > 0) {
-            this.resumptionHandle = null;
-          }
-          this.scheduleReconnect();
-        },
-      },
-    });
+          return;
+        } catch (err) {
+          if (this.userStopped) return;
+          const code = err instanceof LiveSetupError ? err.closeCode : undefined;
+          const raw = err instanceof LiveSetupError ? err.rawError : err;
 
-    if (this.userStopped) {
-      try {
-        session.close();
-      } catch {
-        // Ignora
+          // Se falhou com googleSearch habilitado por cota/config (comum no Free Tier),
+          // desabilita googleSearch nativo para esta chave e re-tenta o MESMO modelo com pesquisar_web.
+          if (
+            includeGoogleSearch &&
+            (this.isQuotaError(raw, code) || this.isModelOrConfigError(raw, code))
+          ) {
+            this.keysWithoutSearchGrounding.add(keyId);
+            const retryToken = await window.cortana.createToken(keyId);
+            if (this.userStopped) return;
+            if (retryToken.ok) {
+              try {
+                const session = await this.connectAndAwaitSetup(
+                  retryToken,
+                  model,
+                  false,
+                  memories,
+                  skills,
+                  settings,
+                  history,
+                  clock,
+                );
+                if (this.userStopped) {
+                  try {
+                    session.close();
+                  } catch {
+                    // Ignora
+                  }
+                  await this.cleanupAll();
+                  return;
+                }
+                if (previousKeyId && previousKeyId !== keyId) {
+                  console.info(`[cortana] Failover silencioso para chave ${retryToken.keyMasked}`);
+                }
+                this.activeKeyId = keyId;
+                this.activeModelIndex = idx;
+                this.session = session;
+                this.reconnectAttempt = 0;
+                this.callbacks.onReconnectingChange(false);
+                if (!this.playback?.isPlaying()) {
+                  this.setState('listening');
+                }
+                return;
+              } catch (retryErr) {
+                const retryCode =
+                  retryErr instanceof LiveSetupError ? retryErr.closeCode : undefined;
+                const retryRaw =
+                  retryErr instanceof LiveSetupError ? retryErr.rawError : retryErr;
+                lastErrorMsg = translateCortanaError(retryRaw, retryCode, model);
+                if (this.isFatalSocketError(retryRaw, retryCode)) {
+                  lastFailureKind = 'auth';
+                  await window.cortana.reportKeyQuota(keyId, lastErrorMsg, 'auth');
+                  break;
+                }
+                if (this.isQuotaError(retryRaw, retryCode)) {
+                  keyHadRealQuotaError = true;
+                  lastFailureKind = 'quota';
+                  if (idx + 1 < LIVE_MODEL_CHAIN.length) {
+                    console.info(`[cortana] Alternando silenciosamente para ${LIVE_MODEL_CHAIN[idx + 1]}...`);
+                  }
+                  continue;
+                }
+                if (this.isModelOrConfigError(retryRaw, retryCode)) {
+                  lastFailureKind = 'model';
+                  if (idx + 1 < LIVE_MODEL_CHAIN.length) {
+                    console.info(`[cortana] Alternando silenciosamente para ${LIVE_MODEL_CHAIN[idx + 1]}...`);
+                  }
+                  continue;
+                }
+                throw retryErr;
+              }
+            }
+          }
+
+          lastErrorMsg = translateCortanaError(raw, code, model);
+
+          if (this.isFatalSocketError(raw, code)) {
+            lastFailureKind = 'auth';
+            await window.cortana.reportKeyQuota(keyId, lastErrorMsg, 'auth');
+            break;
+          }
+
+          if (this.isQuotaError(raw, code)) {
+            keyHadRealQuotaError = true;
+            lastFailureKind = 'quota';
+            if (idx + 1 < LIVE_MODEL_CHAIN.length) {
+              console.info(`[cortana] Alternando silenciosamente para ${LIVE_MODEL_CHAIN[idx + 1]}...`);
+            }
+            continue;
+          }
+
+          if (this.isModelOrConfigError(raw, code)) {
+            lastFailureKind = 'model';
+            if (idx + 1 < LIVE_MODEL_CHAIN.length) {
+              console.info(`[cortana] Alternando silenciosamente para ${LIVE_MODEL_CHAIN[idx + 1]}...`);
+            }
+            continue;
+          }
+
+          throw err;
+        }
       }
-      await this.cleanupAll();
-      return;
-    }
 
-    this.session = session;
-    this.reconnectAttempt = 0;
-    this.callbacks.onReconnectingChange(false);
-    if (this.getState() === 'connecting') {
-      this.setState('listening');
+      if (lastFailureKind === 'auth') {
+        this.activeModelIndex = 0;
+        this.activeKeyId = '';
+        continue;
+      }
+
+      if (keyHadRealQuotaError) {
+        await window.cortana.reportKeyQuota(keyId, lastErrorMsg, 'quota');
+        this.activeModelIndex = 0;
+        this.activeKeyId = '';
+        continue;
+      }
+
+      await this.failWith(lastErrorMsg || 'Nenhum modelo Live disponível no momento.');
+      return;
     }
   }
 
-  private isQuotaOrModelError(err: unknown, closeCode?: number): boolean {
-    if (closeCode === 4029 || closeCode === 1008) {
+  private handleActiveSessionError(raw: unknown): void {
+    if (this.userStopped || this.isSwitchingSession) return;
+    console.error('[cortana] Live error:', raw);
+    if (this.isQuotaError(raw) || this.isModelOrConfigError(raw)) {
+      void this.handleActiveSessionFailover(raw);
+      return;
+    }
+    if (this.isFatalSocketError(raw)) {
+      void this.failWith(translateCortanaError(raw));
+      return;
+    }
+    this.scheduleReconnect();
+  }
+
+  private handleActiveSessionClose(closeEvent: CloseEvent): void {
+    if (this.userStopped || this.isSwitchingSession || this.state === 'error') return;
+    if (closeEvent?.code === 1000) {
+      void this.stop();
+      return;
+    }
+    if (
+      this.isQuotaError(closeEvent?.reason, closeEvent?.code) ||
+      this.isModelOrConfigError(closeEvent?.reason, closeEvent?.code)
+    ) {
+      void this.handleActiveSessionFailover(closeEvent?.reason, closeEvent?.code);
+      return;
+    }
+    if (this.isFatalSocketError(closeEvent?.reason, closeEvent?.code)) {
+      void this.failWith(translateCortanaError(closeEvent?.reason, closeEvent?.code));
+      return;
+    }
+    if (this.resumptionHandle && this.reconnectAttempt > 0) {
+      this.resumptionHandle = null;
+    }
+    this.scheduleReconnect();
+  }
+
+  private isQuotaError(err: unknown, closeCode?: number): boolean {
+    if (closeCode === 4029) {
       return true;
     }
     const lower = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
@@ -927,7 +1563,25 @@ export class CortanaLiveClient {
       lower.includes('credit') ||
       lower.includes('resource_exhausted') ||
       lower.includes('rate limit') ||
+      lower.includes('too many requests')
+    );
+  }
+
+  private isModelOrConfigError(err: unknown, closeCode?: number): boolean {
+    if (this.isQuotaError(err, closeCode)) {
+      return false;
+    }
+    if (closeCode === 1008) {
+      return true;
+    }
+    const lower = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+    return (
       lower.includes('not_found') ||
+      lower.includes('not found') ||
+      lower.includes('not supported') ||
+      lower.includes('no longer available') ||
+      lower.includes('invalid argument') ||
+      lower.includes('unsupported') ||
       (lower.includes('model') && lower.includes('not'))
     );
   }
@@ -939,16 +1593,25 @@ export class CortanaLiveClient {
     const lower = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
     return (
       lower.includes('api_key_invalid') ||
-      lower.includes('api key') ||
+      lower.includes('api key not valid') ||
+      lower.includes('invalid api key') ||
       lower.includes('permission_denied') ||
-      lower.includes('unauthenticated')
+      lower.includes('unauthenticated') ||
+      lower.includes('unauthorized')
     );
   }
 
-  private async handleQuotaOrModelFailover(err: unknown, closeCode?: number): Promise<void> {
+  private async handleActiveSessionFailover(err: unknown, closeCode?: number): Promise<void> {
     if (this.userStopped || this.isSwitchingSession) return;
     this.isSwitchingSession = true;
     this.resumptionHandle = null;
+
+    const pendingUserText =
+      this.transcript.userText.trim() && !this.transcript.assistantText.trim()
+        ? this.transcript.userText.trim()
+        : '';
+
+    this.flushTurnToHistory();
 
     if (this.session) {
       const old = this.session;
@@ -960,42 +1623,53 @@ export class CortanaLiveClient {
       }
     }
 
-    this.failedModelOnKeyCount += 1;
+    const currentModel = LIVE_MODEL_CHAIN[this.activeModelIndex] ?? LIVE_MODEL_CHAIN[0];
+    const quotaHit = this.isQuotaError(err, closeCode);
 
-    // 1. Tenta o proximo modelo na cadeia (cotas muitas vezes sao separadas por modelo)
-    if (this.failedModelOnKeyCount < LIVE_MODEL_CHAIN.length) {
-      this.activeModelIndex = (this.activeModelIndex + 1) % LIVE_MODEL_CHAIN.length;
-      const nextModel = LIVE_MODEL_CHAIN[this.activeModelIndex];
-      this.callbacks.onNotice(`Alternando para ${nextModel}...`);
-      this.setState('connecting');
-      try {
-        await this.openLiveSession(true);
-        this.isSwitchingSession = false;
-        return;
-      } catch (retryErr) {
-        console.error('[cortana] Falha ao alternar modelo:', retryErr);
-      }
-    }
-
-    // 2. Esgotou modelos na chave atual -> coloca chave em cooldown e tenta proxima chave
-    if (this.activeKeyId) {
+    if (quotaHit && this.activeKeyId) {
+      // Cota atingida: marca esta chave em pausa e assume a próxima chave imediatamente de forma silenciosa.
       await window.cortana.reportKeyQuota(
         this.activeKeyId,
-        translateCortanaError(err, closeCode),
+        translateCortanaError(err, closeCode, currentModel),
+        'quota',
       );
+      this.activeKeyId = '';
+      this.activeModelIndex = 0;
+    } else if (this.activeModelIndex + 1 < LIVE_MODEL_CHAIN.length) {
+      this.activeModelIndex += 1;
+    } else if (this.activeKeyId) {
+      await window.cortana.reportKeyQuota(
+        this.activeKeyId,
+        translateCortanaError(err, closeCode, currentModel),
+        'quota',
+      );
+      this.activeKeyId = '';
+      this.activeModelIndex = 0;
     }
-
-    this.activeModelIndex = 0;
-    this.failedModelOnKeyCount = 0;
-    this.callbacks.onNotice('Tentando chave reserva...');
-    this.setState('connecting');
 
     try {
       await this.openLiveSession(true);
       this.isSwitchingSession = false;
-    } catch (nextKeyErr) {
+
+      const resumedSession = this.session as Session | null;
+      if (pendingUserText && resumedSession && !this.userStopped) {
+        try {
+          resumedSession.sendClientContent({
+            turns: [{ role: 'user', parts: [{ text: pendingUserText }] }],
+            turnComplete: true,
+          });
+        } catch {
+          // Ignora se a sessão ainda estiver estabilizando
+        }
+      }
+    } catch (nextErr) {
       this.isSwitchingSession = false;
-      await this.enterQuotaExhausted(translateCortanaError(nextKeyErr));
+      const message = translateCortanaError(nextErr);
+      if (this.isQuotaError(nextErr)) {
+        await this.enterQuotaExhausted(message);
+      } else {
+        await this.failWith(message);
+      }
     }
   }
 
@@ -1042,6 +1716,7 @@ export class CortanaLiveClient {
     if (this.userStopped || this.isSwitchingSession) return;
     this.isSwitchingSession = true;
     this.callbacks.onReconnectingChange(true);
+    this.flushTurnToHistory();
 
     try {
       if (this.session) {
@@ -1182,6 +1857,21 @@ export class CortanaLiveClient {
         return { ok: Boolean(conteudo), salvo: conteudo };
       }
 
+      case 'consultar_memoria': {
+        const consulta = typeof args.consulta === 'string' ? args.consulta.trim() : undefined;
+        const limite =
+          typeof args.limite === 'number' && Number.isFinite(args.limite) ? args.limite : 20;
+        return (await window.cortana.searchMemory(consulta, limite)) as unknown as Record<
+          string,
+          unknown
+        >;
+      }
+
+      case 'consultar_horario_brasilia': {
+        const clock = await window.cortana.getBrasiliaTime().catch(() => getBrasiliaClock());
+        return { ok: true, ...clock };
+      }
+
       case 'mostrar_diagrama': {
         const titulo = String(args.titulo ?? 'Diagrama').trim() || 'Diagrama';
         const rawSvg = String(args.svg ?? '');
@@ -1318,8 +2008,97 @@ export class CortanaLiveClient {
         return res;
       }
 
+      case 'pesquisar_web': {
+        const res = await window.cortana.pesquisarWeb(String(args.consulta ?? ''));
+        if (Array.isArray(res.resultados)) {
+          const parsedSources: SourceCitation[] = [];
+          for (const item of res.resultados as Array<{ titulo?: unknown; url?: unknown }>) {
+            const uri = typeof item?.url === 'string' ? item.url.trim() : '';
+            const title = typeof item?.titulo === 'string' ? item.titulo.trim() : '';
+            if (uri && title) {
+              parsedSources.push({ title, uri });
+            }
+          }
+          if (parsedSources.length > 0) {
+            this.updateTranscript({
+              userText: this.transcript.userText,
+              assistantText: this.transcript.assistantText,
+              sources: mergeSources(this.transcript.sources, parsedSources.slice(0, 4)),
+            });
+          }
+        }
+        return res;
+      }
+
       case 'status_claude_code':
         return (await window.cortana.getClaudeCodeStatus()) as unknown as Record<string, unknown>;
+
+      case 'ver_tela': {
+        const pergunta = typeof args.pergunta === 'string' ? args.pergunta.trim() : undefined;
+        const [frame, analysis] = await Promise.all([
+          window.cortana.captureScreen().catch(() => ({ ok: false as const })),
+          window.cortana.analisarTela(pergunta),
+        ]);
+        const frameSent = frame.ok ? this.sendRealtimeFrame(frame) : false;
+        if (analysis.ok === false && frameSent) {
+          return {
+            ok: true,
+            quadroEnviado: true,
+            aviso: analysis.erro,
+          };
+        }
+        return analysis;
+      }
+
+      case 'alternar_visao_tela': {
+        const ativa = Boolean(args.ativa);
+        const telaInteira = ativa && Boolean(args.tela_inteira);
+        this.setVisionEnabled(ativa);
+        this.callbacks.onVisionChange?.(ativa, telaInteira);
+        return {
+          ok: true,
+          visaoAtiva: ativa,
+          telaInteira,
+        };
+      }
+
+      case 'controlar_janela': {
+        const rawAcao = String(args.acao ?? 'focar').trim().toLowerCase();
+        const acao =
+          rawAcao === 'minimizar' ||
+          rawAcao === 'maximizar' ||
+          rawAcao === 'restaurar' ||
+          rawAcao === 'focar'
+            ? rawAcao
+            : 'focar';
+        return window.cortana.controlarJanela(String(args.janela ?? ''), acao);
+      }
+
+      case 'controlar_midia': {
+        const rawAcao = String(args.acao ?? 'play_pause').trim().toLowerCase();
+        const acao =
+          rawAcao === 'proxima' || rawAcao === 'anterior' || rawAcao === 'parar'
+            ? rawAcao
+            : 'play_pause';
+        return window.cortana.controlarMidia(acao);
+      }
+
+      case 'ajustar_volume': {
+        const rawAcao = String(args.acao ?? 'mutar').trim().toLowerCase();
+        const acao =
+          rawAcao === 'aumentar' || rawAcao === 'diminuir' ? rawAcao : 'mutar';
+        const passos = typeof args.passos === 'number' ? args.passos : 3;
+        return window.cortana.ajustarVolume(acao, passos);
+      }
+
+      case 'ler_clipboard':
+        return window.cortana.lerClipboard();
+
+      case 'copiar_clipboard':
+        return window.cortana.copiarClipboard(String(args.texto ?? ''));
+
+      case 'minimizar_tudo':
+        return window.cortana.minimizarTudo();
 
       default:
         return { ok: false, erro: `Ferramenta desconhecida: ${call.name}` };
@@ -1327,26 +2106,28 @@ export class CortanaLiveClient {
   }
 
   private async handleToolCalls(calls: FunctionCall[]): Promise<void> {
-    const responses = [];
+    const responses = await Promise.all(
+      calls.map(async (call) => {
+        let responsePayload: Record<string, unknown>;
+        try {
+          responsePayload = await this.runSingleToolCall(call);
+        } catch (err) {
+          responsePayload = {
+            ok: false,
+            erro: err instanceof Error ? err.message : String(err),
+          };
+        }
 
-    for (const call of calls) {
-      let responsePayload: Record<string, unknown>;
-      try {
-        responsePayload = await this.runSingleToolCall(call);
-      } catch (err) {
-        responsePayload = {
-          ok: false,
-          erro: err instanceof Error ? err.message : String(err),
+        return {
+          id: call.id,
+          name: call.name,
+          response: responsePayload,
+          ...(call.name === 'pedir_claude_code'
+            ? { scheduling: FunctionResponseScheduling.WHEN_IDLE }
+            : {}),
         };
-      }
-
-      responses.push({
-        id: call.id,
-        name: call.name,
-        response: responsePayload,
-        scheduling: FunctionResponseScheduling.WHEN_IDLE,
-      });
-    }
+      }),
+    );
 
     if (responses.length > 0 && this.session && !this.userStopped) {
       try {

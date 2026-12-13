@@ -1,3 +1,6 @@
+import { getBrasiliaClock } from './brasiliaTime';
+import { pickPersonalizedGreeting } from './greetings';
+
 export interface LocalChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -220,6 +223,8 @@ function evaluateSafeMath(rawInput: string): number | null {
 
 export async function executeLocalCommand(
   rawText: string,
+  assistantName = 'Cortana',
+  userName = '',
 ): Promise<{ reply: string; actionDone: boolean }> {
   const original = rawText.trim();
   if (!original) {
@@ -234,9 +239,10 @@ export async function executeLocalCommand(
   if (
     /^(oi|ola|e ai|eai|bom dia|boa tarde|boa noite|tudo bem|como vai|hello|hi)$/.test(norm)
   ) {
+    const clock = getBrasiliaClock();
+    const greetingLine = pickPersonalizedGreeting(clock, userName, assistantName);
     return {
-      reply:
-        'Oi! Estou no Modo Texto Local (sem uso de IA). Posso abrir programas, navegadores, sites, soluções e pastas, consultar agenda/notas e acionar o Claude Code. O que você precisa?',
+      reply: `${greetingLine} (Modo Texto Local — horário de Brasília: ${clock.timeHM}. Posso abrir programas, pastas, sites, soluções e notas.)`,
       actionDone: true,
     };
   }
@@ -251,23 +257,77 @@ export async function executeLocalCommand(
   if (/\b(ajuda|comandos|o que voce faz)\b/.test(norm)) {
     return {
       reply:
-        'Sem IA eu continuo executando ações locais: "abre o chrome", "abre youtube", "abre github no edge", "abre solução cortana", "abre a calculadora", "pesquisa previsão do tempo", "agenda", "anota ...", "lembra que ...", "abre downloads".',
+        'Sem IA eu continuo executando ações locais: "abre o chrome", "abre youtube", "pausa a música", "aumenta o volume", "muta o som", "lê o que eu copiei", "minimiza tudo", "abre a calculadora", "pesquisa previsão do tempo", "agenda", "anota ...", "abre downloads".',
       actionDone: true,
     };
   }
 
+  // 1.5. Comandos instantaneos de sistema (midia, volume, clipboard, minimizar tudo)
+  if (/^(?:pausa|pausar|toca|tocar|play|pause|retoma|continua)\s*(?:a\s+)?(?:musica|som|midia|video)?$/.test(norm)) {
+    await window.cortana.controlarMidia('play_pause');
+    return { reply: 'Feito! Alternei play/pause da mídia.', actionDone: true };
+  }
+
+  if (/\b(proxima musica|proxima faixa|pula musica|pular musica|avanca musica)\b/.test(norm)) {
+    await window.cortana.controlarMidia('proxima');
+    return { reply: 'Pulando para a próxima faixa.', actionDone: true };
+  }
+
+  if (/\b(musica anterior|faixa anterior|volta musica|voltar musica)\b/.test(norm)) {
+    await window.cortana.controlarMidia('anterior');
+    return { reply: 'Voltando para a faixa anterior.', actionDone: true };
+  }
+
+  if (/\b(aumenta|aumentar|sobe|subir)\s+(?:o\s+)?volume\b/.test(norm)) {
+    await window.cortana.ajustarVolume('aumentar', 4);
+    return { reply: 'Volume aumentado.', actionDone: true };
+  }
+
+  if (/\b(abaixa|abaixar|diminui|diminuir|reduz|reduzir)\s+(?:o\s+)?volume\b/.test(norm)) {
+    await window.cortana.ajustarVolume('diminuir', 4);
+    return { reply: 'Volume diminuído.', actionDone: true };
+  }
+
+  if (/\b(muta|mutar|silencia|silenciar|desmuta|desmutar|tira o som)\b/.test(norm)) {
+    await window.cortana.ajustarVolume('mutar', 1);
+    return { reply: 'Áudio alternado (mudo/ativo).', actionDone: true };
+  }
+
+  if (/\b(minimiza tudo|minimizar tudo|mostra a area de trabalho|mostrar area de trabalho)\b/.test(norm)) {
+    await window.cortana.minimizarTudo();
+    return { reply: 'Todas as janelas minimizadas.', actionDone: true };
+  }
+
+  if (/\b(le o que eu copiei|ler clipboard|area de transferencia|o que eu copiei)\b/.test(norm)) {
+    const res = await window.cortana.lerClipboard();
+    const txt = typeof res.texto === 'string' ? res.texto : '';
+    return {
+      reply: txt ? `Na área de transferência: "${txt.slice(0, 300)}"` : 'A área de transferência está vazia.',
+      actionDone: true,
+    };
+  }
+
+  const copyMatch = /^(?:copia|copiar)\s+(?:isso|isto|o texto)?\s*:?\s*(.+)$/i.exec(text);
+  if (copyMatch && copyMatch[1].trim()) {
+    await window.cortana.copiarClipboard(copyMatch[1].trim());
+    return { reply: 'Texto copiado para a área de transferência.', actionDone: true };
+  }
+
   // 2. Hora, data e calculo matematico simples
   if (/\b(que horas|horario|hora atual)\b/.test(norm)) {
-    const hora = new Intl.DateTimeFormat('pt-BR', {
-      hour: '2-digit',
-      minute: '2-digit',
-    }).format(new Date());
-    return { reply: `Agora são ${hora}.`, actionDone: true };
+    const clock = getBrasiliaClock();
+    return {
+      reply: `Agora são ${clock.timeHM} (horário oficial de Brasília).`,
+      actionDone: true,
+    };
   }
 
   if (/\b(que dia|data de hoje|qual a data)\b/.test(norm) && !norm.includes('agenda')) {
-    const data = new Intl.DateTimeFormat('pt-BR', { dateStyle: 'full' }).format(new Date());
-    return { reply: `Hoje é ${data}.`, actionDone: true };
+    const clock = getBrasiliaClock();
+    return {
+      reply: `Hoje é ${clock.weekday}, ${clock.dateBR} (horário de Brasília).`,
+      actionDone: true,
+    };
   }
 
   const mathMatch = /^(?:quanto\s+[eé]|calcula|calcular|resolve|resolver)?\s*([\d+\-*/().,\sx×÷]+)$/i.exec(
@@ -296,6 +356,31 @@ export async function executeLocalCommand(
     }
     return {
       reply: `Suas memórias: ${items.map((m) => m.content).join('; ')}.`,
+      actionDone: true,
+    };
+  }
+
+  const searchMemMatch =
+    /^(?:buscar|procurar|consultar|pesquisar)\s+(?:na\s+|no\s+)?(?:memoria|historico)(?:\s+(?:sobre|por))?\s+(.+)$/i.exec(
+      text,
+    );
+  if (searchMemMatch) {
+    const query = searchMemMatch[1].trim();
+    const res = await window.cortana.searchMemory(query, 5);
+    if (res.matches.length === 0) {
+      return {
+        reply: `Não encontrei nada sobre "${query}" nas ${res.totalHistoryItems} mensagens e ${res.totalMemories} memórias salvas.`,
+        actionDone: true,
+      };
+    }
+    const snippets = res.matches
+      .map(
+        (m) =>
+          `[${m.brasiliaDateTime}] ${m.role === 'user' ? 'Você' : m.role === 'assistant' ? assistantName : 'Memória'}: ${m.text}`,
+      )
+      .join(' | ');
+    return {
+      reply: `Encontrei ${res.matches.length} registro(s): ${snippets}`,
       actionDone: true,
     };
   }

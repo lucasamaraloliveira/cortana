@@ -1,8 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
-import { app, shell } from 'electron';
-import { moveWindowToPrimaryDisplay } from './winInput';
+import { app, clipboard, shell } from 'electron';
+import { requireConfirmation } from './safetyGate';
+import {
+  focusWindowByName,
+  moveWindowToPrimaryDisplay,
+  winKeyCombination,
+  winTapVirtualKey,
+} from './winInput';
 
 interface ProgramEntry {
   command: string;
@@ -321,6 +327,62 @@ const BROWSER_KEY_ALIASES: Record<string, string> = {
 
 let startAppsCache: { fetchedAt: number; items: StartAppEntry[] } | null = null;
 
+const SAFE_DESKTOP_EXTENSIONS = new Set([
+  '.txt',
+  '.md',
+  '.json',
+  '.csv',
+  '.log',
+  '.xml',
+  '.yaml',
+  '.yml',
+  '.html',
+  '.css',
+]);
+
+const SENSITIVE_SHELL_OR_LOLBIN = new Set([
+  'cmd',
+  'powershell',
+  'pwsh',
+  'wsl',
+  'prompt de comando',
+  'wscript',
+  'cscript',
+  'mshta',
+  'rundll32',
+  'regsvr32',
+  'certutil',
+  'bitsadmin',
+  'msiexec',
+  'reg',
+  'net',
+  'sc',
+  'schtasks',
+  'wmic',
+]);
+
+const DANGEROUS_EXEC_EXTENSIONS = new Set([
+  '.bat',
+  '.cmd',
+  '.ps1',
+  '.vbs',
+  '.vbe',
+  '.js',
+  '.jse',
+  '.wsf',
+  '.wsh',
+  '.hta',
+  '.scr',
+  '.com',
+  '.pif',
+  '.msi',
+  '.reg',
+]);
+
+function isUncPath(rawPath: string): boolean {
+  return /^(?:\\\\|\/\/)/.test(rawPath.trim());
+}
+
 export function normalizeSearchText(text: string): string {
   return text
     .trim()
@@ -357,8 +419,26 @@ function resolveFolderPath(rawFolder: string): string {
   return path.resolve(rawFolder);
 }
 
-export async function abrirPasta(pasta: string): Promise<Record<string, unknown>> {
+export async function abrirPasta(
+  pasta: string,
+  onStep?: (stepText: string) => void,
+): Promise<Record<string, unknown>> {
+  onStep?.(`Localizando pasta "${pasta}"...`);
+  if (isUncPath(pasta)) {
+    return {
+      ok: false,
+      erro: 'Caminhos de rede UNC não são permitidos ao abrir pastas.',
+    };
+  }
+
   const target = resolveFolderPath(pasta);
+  if (isUncPath(target)) {
+    return {
+      ok: false,
+      erro: 'Caminhos de rede UNC não são permitidos ao abrir pastas.',
+    };
+  }
+
   if (!fs.existsSync(target)) {
     return {
       ok: false,
@@ -366,6 +446,24 @@ export async function abrirPasta(pasta: string): Promise<Record<string, unknown>
     };
   }
 
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(target);
+  } catch {
+    return {
+      ok: false,
+      erro: `Não consegui acessar a pasta "${target}".`,
+    };
+  }
+
+  if (!stat.isDirectory()) {
+    return {
+      ok: false,
+      erro: 'O caminho informado não é uma pasta.',
+    };
+  }
+
+  onStep?.(`Abrindo "${path.basename(target) || target}" no Explorador...`);
   const openError = await shell.openPath(target);
   if (openError) {
     return {
@@ -437,9 +535,15 @@ function collectShortcutsRecursive(dir: string, depth: number, results: Array<{ 
   }
 }
 
-function findStartMenuShortcut(query: string): string | null {
-  const normalizedQuery = normalizeSearchText(query);
-  if (!normalizedQuery) return null;
+let shortcutsCache: {
+  fetchedAt: number;
+  items: Array<{ name: string; fullPath: string }>;
+} | null = null;
+
+function getCachedShortcuts(): Array<{ name: string; fullPath: string }> {
+  if (shortcutsCache && Date.now() - shortcutsCache.fetchedAt < 60_000) {
+    return shortcutsCache.items;
+  }
 
   const roots = [
     path.join(process.env.ProgramData ?? 'C:\\ProgramData', 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
@@ -453,6 +557,16 @@ function findStartMenuShortcut(query: string): string | null {
     collectShortcutsRecursive(root, 0, shortcuts);
   }
 
+  shortcutsCache = { fetchedAt: Date.now(), items: shortcuts };
+  return shortcuts;
+}
+
+function findStartMenuShortcut(query: string): string | null {
+  const normalizedQuery = normalizeSearchText(query);
+  if (!normalizedQuery) return null;
+
+  const shortcuts = getCachedShortcuts();
+
   const exact = shortcuts.find((s) => s.name === normalizedQuery);
   if (exact) return exact.fullPath;
 
@@ -461,6 +575,17 @@ function findStartMenuShortcut(query: string): string | null {
 
   const includes = shortcuts.find((s) => s.name.includes(normalizedQuery));
   return includes?.fullPath ?? null;
+}
+
+export function warmSystemCaches(): void {
+  try {
+    getCachedShortcuts();
+  } catch {
+    // Ignora falha ao pré-aquecer atalhos
+  }
+  void getInstalledStartApps().catch(() => {
+    // Ignora falha ao pré-aquecer StartApps
+  });
 }
 
 function getInstalledStartApps(): Promise<StartAppEntry[]> {
@@ -580,7 +705,8 @@ export async function salvarArquivoDesktop(
 ): Promise<Record<string, unknown>> {
   const base = path.basename(nomeArquivo.trim() || 'nota-cortana.txt');
   const sanitized = base.replace(/[<>:"/\\|?*]/g, '_').trim() || 'nota-cortana.txt';
-  const finalName = path.extname(sanitized) ? sanitized : `${sanitized}.txt`;
+  const ext = path.extname(sanitized).toLowerCase();
+  const finalName = !ext || !SAFE_DESKTOP_EXTENSIONS.has(ext) ? `${sanitized}.txt` : sanitized;
   const targetPath = path.join(app.getPath('desktop'), finalName);
 
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
@@ -641,53 +767,128 @@ async function spawnExecutableAndFocus(
   });
   child.unref();
 
-  await new Promise((r) => setTimeout(r, 900));
-  const moved = await moveWindowToPrimaryDisplay(child.pid, hints);
+  // Move janela para a tela principal em segundo plano sem travar a resposta da IA
+  setTimeout(() => {
+    void moveWindowToPrimaryDisplay(child.pid, hints).catch(() => {});
+  }, 450);
 
   return {
     ok: true,
     programa,
     executavel: exePath,
     pid: child.pid,
-    movidoParaTelaPrincipal: moved,
   };
 }
 
-export async function abrirPrograma(programa: string): Promise<Record<string, unknown>> {
+export async function abrirPrograma(
+  programa: string,
+  onStep?: (stepText: string) => void,
+): Promise<Record<string, unknown>> {
   const raw = programa.trim();
   if (!raw) {
     return { ok: false, erro: 'Nome do programa não informado.' };
   }
 
-  // 1. Caminho direto existente em disco
+  if (isUncPath(raw)) {
+    return { ok: false, erro: 'Caminhos de rede UNC não são permitidos.' };
+  }
+
+  // 1. Caminho direto existente em disco -> exige confirmacao para evitar execucao silenciosa
   if ((raw.includes('\\') || raw.includes('/') || /^[a-zA-Z]:/.test(raw)) && fs.existsSync(raw)) {
-    const openError = await shell.openPath(raw);
-    if (openError) {
-      return { ok: false, erro: `Não consegui abrir "${raw}": ${openError}` };
+    const ext = path.extname(raw).toLowerCase();
+    const baseName = path.basename(raw);
+    if (ext === '.exe' || ext === '.lnk' || ext === '.appref-ms') {
+      const appQuery = path.basename(raw, ext);
+      if (await focusWindowByName(appQuery)) {
+        onStep?.(`Focando "${appQuery}" que já está aberto...`);
+        return { ok: true, programa: appQuery, jaEstavaAberto: true };
+      }
     }
-    return { ok: true, programa: raw, executavel: raw };
+    const label = DANGEROUS_EXEC_EXTENSIONS.has(ext)
+      ? `Executar arquivo "${baseName}"`
+      : `Abrir arquivo "${baseName}"`;
+
+    return requireConfirmation(label, async () => {
+      const openError = await shell.openPath(raw);
+      if (openError) {
+        return { ok: false, erro: `Não consegui abrir "${raw}": ${openError}` };
+      }
+      return { ok: true, programa: raw, executavel: raw };
+    });
   }
 
   const normalized = normalizeSearchText(raw);
+  const normalizedWithoutExe = normalized.replace(/\.exe$/i, '');
   const alias = PROGRAM_ALIASES[normalized];
 
-  // 2. Alias com URI especial (ex: navegador padrao, configuracoes)
-  if (alias?.externalUri) {
-    await shell.openExternal(alias.externalUri);
-    return { ok: true, programa: raw, uri: alias.externalUri };
-  }
+  const executeProgramLookup = async (): Promise<Record<string, unknown>> => {
+    // 1.5. Se o aplicativo ja estiver aberto em execucao no Windows, apenas foca a janela existente
+    onStep?.(`Verificando se "${raw}" já está aberto...`);
+    const extraHints = [normalizedWithoutExe, ...(alias?.hints ?? [])].filter((c) => c.trim().length > 0);
+    if (await focusWindowByName(raw, extraHints)) {
+      onStep?.(`Focando "${raw}" que já está aberto...`);
+      return { ok: true, programa: raw, jaEstavaAberto: true };
+    }
+    // 2. Alias com URI especial (ex: navegador padrao, configuracoes)
+    if (alias?.externalUri) {
+      await shell.openExternal(alias.externalUri);
+      return { ok: true, programa: raw, uri: alias.externalUri };
+    }
 
-  // 3. Alias resolvido em caminhos conhecidos ou PATH
-  if (alias) {
-    const resolvedAliasExe = await resolveExecutablePath(alias);
-    if (resolvedAliasExe) {
+    // 3. Alias resolvido em caminhos conhecidos ou PATH
+    if (alias) {
+      onStep?.(`Localizando executável de "${raw}"...`);
+      const resolvedAliasExe = await resolveExecutablePath(alias);
+      if (resolvedAliasExe) {
+        onStep?.(`Iniciando "${raw}"...`);
+        try {
+          return await spawnExecutableAndFocus(
+            resolvedAliasExe,
+            alias.args ?? [],
+            raw,
+            alias.hints,
+          );
+        } catch (err) {
+          return {
+            ok: false,
+            erro: `Não consegui abrir "${raw}": ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+      }
+    }
+
+    // 4. Atalho .lnk no Menu Iniciar ou Area de Trabalho
+    onStep?.(`Buscando "${raw}" nos atalhos do Windows...`);
+    const shortcutPath = findStartMenuShortcut(raw);
+    if (shortcutPath) {
+      onStep?.(`Abrindo atalho de "${raw}"...`);
+      const openError = await shell.openPath(shortcutPath);
+      if (!openError) {
+        return { ok: true, programa: raw, executavel: shortcutPath };
+      }
+    }
+
+    // 5. App instalado via Microsoft Store / UWP (Get-StartApps)
+    onStep?.(`Procurando "${raw}" nos aplicativos instalados...`);
+    const startApp = await findStartAppMatch(raw);
+    if (startApp) {
+      onStep?.(`Iniciando "${startApp.Name}"...`);
+      const child = spawn('explorer.exe', [`shell:AppsFolder\\${startApp.AppID}`], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: false,
+      });
+      child.unref();
+      return { ok: true, programa: startApp.Name, appId: startApp.AppID };
+    }
+
+    // 6. Tentativa direta no PATH via where.exe (sem falso positivo)
+    onStep?.(`Verificando "${raw}" no PATH do sistema...`);
+    const directExe = await whereCommand(raw);
+    if (directExe) {
+      onStep?.(`Executando "${raw}"...`);
       try {
-        return await spawnExecutableAndFocus(
-          resolvedAliasExe,
-          alias.args ?? [],
-          raw,
-          alias.hints,
-        );
+        return await spawnExecutableAndFocus(directExe, [], raw, [normalizedWithoutExe]);
       } catch (err) {
         return {
           ok: false,
@@ -695,46 +896,21 @@ export async function abrirPrograma(programa: string): Promise<Record<string, un
         };
       }
     }
-  }
 
-  // 4. Atalho .lnk no Menu Iniciar ou Area de Trabalho
-  const shortcutPath = findStartMenuShortcut(raw);
-  if (shortcutPath) {
-    const openError = await shell.openPath(shortcutPath);
-    if (!openError) {
-      return { ok: true, programa: raw, executavel: shortcutPath };
-    }
-  }
-
-  // 5. App instalado via Microsoft Store / UWP (Get-StartApps)
-  const startApp = await findStartAppMatch(raw);
-  if (startApp) {
-    const child = spawn('explorer.exe', [`shell:AppsFolder\\${startApp.AppID}`], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: false,
-    });
-    child.unref();
-    return { ok: true, programa: startApp.Name, appId: startApp.AppID };
-  }
-
-  // 6. Tentativa direta no PATH via where.exe (sem falso positivo)
-  const directExe = await whereCommand(raw);
-  if (directExe) {
-    try {
-      return await spawnExecutableAndFocus(directExe, [], raw, [normalized.replace(/\.exe$/i, '')]);
-    } catch (err) {
-      return {
-        ok: false,
-        erro: `Não consegui abrir "${raw}": ${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-  }
-
-  return {
-    ok: false,
-    erro: `Não encontrei o programa "${raw}" instalado neste computador.`,
+    return {
+      ok: false,
+      erro: `Não encontrei o programa "${raw}" instalado neste computador.`,
+    };
   };
+
+  if (SENSITIVE_SHELL_OR_LOLBIN.has(normalizedWithoutExe)) {
+    return requireConfirmation(
+      `Abrir terminal/ferramenta de sistema "${raw}"`,
+      executeProgramLookup,
+    );
+  }
+
+  return executeProgramLookup();
 }
 
 const IGNORED_SOLUTION_DIRS = new Set([
@@ -865,11 +1041,21 @@ export async function abrirSolucao(alvo: string): Promise<Record<string, unknown
   }
 
   // 1. Caminho direto para arquivo ou pasta existente
+  if (isUncPath(raw)) {
+    return { ok: false, erro: 'Caminhos de rede UNC não são permitidos.' };
+  }
   const directCandidate =
     fs.existsSync(raw) ? raw : path.isAbsolute(raw) ? raw : path.resolve(process.cwd(), raw);
   if ((raw.includes('\\') || raw.includes('/') || raw.includes('.')) && fs.existsSync(directCandidate)) {
     const stat = fs.statSync(directCandidate);
     if (stat.isFile()) {
+      const lowerFile = directCandidate.toLowerCase();
+      if (!SOLUTION_EXTENSIONS.some((ext) => lowerFile.endsWith(ext))) {
+        return {
+          ok: false,
+          erro: 'Apenas arquivos de solução (.sln, .slnx, .code-workspace) podem ser abertos diretamente.',
+        };
+      }
       const openError = await shell.openPath(directCandidate);
       if (openError) {
         return { ok: false, erro: `Não consegui abrir "${directCandidate}": ${openError}` };
@@ -959,4 +1145,61 @@ export async function abrirSolucao(alvo: string): Promise<Record<string, unknown
     ok: false,
     erro: `Não encontrei nenhuma solução, projeto ou programa chamado "${raw}".`,
   };
+}
+
+export type MediaControlAction = 'play_pause' | 'proxima' | 'anterior' | 'parar';
+
+export async function controlarMidia(acao: MediaControlAction): Promise<Record<string, unknown>> {
+  const vkMap: Record<MediaControlAction, number> = {
+    play_pause: 0xb3,
+    proxima: 0xb0,
+    anterior: 0xb1,
+    parar: 0xb2,
+  };
+  const vk = vkMap[acao] ?? 0xb3;
+  await winTapVirtualKey(vk, 1);
+  return { ok: true, acao };
+}
+
+export type VolumeControlAction = 'aumentar' | 'diminuir' | 'mutar';
+
+export async function ajustarVolume(
+  acao: VolumeControlAction,
+  passos = 3,
+): Promise<Record<string, unknown>> {
+  if (acao === 'mutar') {
+    await winTapVirtualKey(0xad, 1);
+    return { ok: true, acao: 'mutar' };
+  }
+  const count = Math.max(1, Math.min(15, Math.round(passos)));
+  const vk = acao === 'aumentar' ? 0xaf : 0xae;
+  await winTapVirtualKey(vk, count);
+  return { ok: true, acao, passos: count };
+}
+
+export function lerClipboard(): Record<string, unknown> {
+  const texto = clipboard.readText() ?? '';
+  if (!texto.trim()) {
+    return { ok: true, vazio: true, texto: '' };
+  }
+  return {
+    ok: true,
+    vazio: false,
+    texto: texto.slice(0, 8000),
+    tamanho: texto.length,
+  };
+}
+
+export function copiarParaClipboard(texto: string): Record<string, unknown> {
+  const clean = String(texto ?? '');
+  if (!clean) {
+    return { ok: false, erro: 'Texto vazio para copiar.' };
+  }
+  clipboard.writeText(clean);
+  return { ok: true, tamanho: clean.length };
+}
+
+export async function minimizarTudo(): Promise<Record<string, unknown>> {
+  await winKeyCombination(['WIN', 'D']);
+  return { ok: true, acao: 'minimizar_tudo' };
 }
