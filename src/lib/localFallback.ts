@@ -221,6 +221,79 @@ function evaluateSafeMath(rawInput: string): number | null {
   }
 }
 
+const CHAIN_ACTION_VERBS =
+  '(?:abre|abra|abrir|fecha|fechar|minimiza|minimizar|maximiza|maximizar|foca|focar|restaura|restaurar|pausa|pausar|toca|tocar|proxima|anterior|aumenta|aumentar|abaixa|abaixar|diminui|diminuir|muta|mutar|silencia|silenciar|pesquisa|pesquisar|busca|buscar|anota|anotar|salva|salvar|copia|copiar|tira|tirar|ativa|ativar|le|ler|espera|esperar|aguarda|aguardar|clica|clicar|seleciona|selecionar|escolhe|escolher|digita|digitar|escreve|escrever|manda|mandar|envia|enviar|entra|entrar|vai|ir)';
+
+const UI_INTERACTION_RE =
+  /\b(seleciona|selecionar|escolhe|escolher|clica|clicar|digita|digitar|escreve|escrever|preenche|preencher|manda|mandar|envia|enviar|perfil|login|logar|entra na conta|fecha modal|fecha popup|aperta|apertar|pressiona|pressionar|marca|marcar|desmarca|desmarcar|rola|rolar|busca dentro|procura dentro)\b/i;
+
+export function splitChainedCommands(raw: string): string[] {
+  const cleaned = raw.trim();
+  if (!cleaned) return [];
+
+  // 1. Separadores explícitos (;, &&, ->, e depois, depois, então)
+  const primaryParts = cleaned
+    .split(/\s*(?:;|&&|->|\be\s+depois\b|\bdepois\b|\bent[aã]o\b)\s*/i)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  // 2. Quebra " e <verbo de ação>" quando houver outra ação encadeada
+  const splitRegex = new RegExp(`\\s+e\\s+(?=${CHAIN_ACTION_VERBS}\\b)`, 'i');
+  const result: string[] = [];
+  for (const part of primaryParts) {
+    const sub = part
+      .split(splitRegex)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    result.push(...sub);
+  }
+  return result;
+}
+
+function extractOpenAppName(rawStep: string): string | null {
+  const cleaned = stripConversationalFillers(rawStep);
+  const m =
+    /^(?:abre|abra|abrir|inicia|iniciar|foca|focar|vai\s+para)\s+(.+)$/i.exec(cleaned);
+  if (!m) return null;
+  const candidate = stripArticleAndNounPrefix(m[1].trim(), [
+    'programa',
+    'aplicativo',
+    'app',
+    'navegador',
+    'browser',
+    'janela',
+  ]);
+  if (!candidate || resolveSiteUrl(candidate)) return null;
+  return candidate;
+}
+
+function isTrivialFastCommand(norm: string): boolean {
+  if (
+    /^(oi|ola|e ai|eai|bom dia|boa tarde|boa noite|tudo bem|como vai|hello|hi|obrigado|obrigada|valeu|brigadao|show|perfeito|beleza|top)$/.test(
+      norm,
+    )
+  ) {
+    return true;
+  }
+  if (/^(sim|confirmo|pode fazer|autorizo|nao|cancela|cancelar)$/.test(norm)) {
+    return true;
+  }
+  if (/\b(que horas|horario|hora atual|que dia|data de hoje|qual a data)\b/.test(norm)) {
+    return true;
+  }
+  if (
+    /^(?:pausa|pausar|toca|tocar|play|pause|retoma|continua)\s*(?:a\s+)?(?:musica|som|midia|video)?$/.test(
+      norm,
+    ) ||
+    /\b(proxima musica|proxima faixa|pula musica|musica anterior|faixa anterior|aumenta o volume|abaixa o volume|diminui o volume|muta o som|silencia o som|minimiza tudo)\b/.test(
+      norm,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export async function executeLocalCommand(
   rawText: string,
   assistantName = 'Cortana',
@@ -244,6 +317,173 @@ export async function executeLocalCommand(
     return {
       reply: `${greetingLine} (Modo Texto Local — horário de Brasília: ${clock.timeHM}. Posso abrir programas, pastas, sites, soluções e notas.)`,
       actionDone: true,
+    };
+  }
+
+  if (/^(?:sim|confirmo|pode fazer|autorizo)$/.test(norm)) {
+    const res = await window.cortana.executeConfirmedAction();
+    if (res.ok) {
+      return { reply: `Ação confirmada e executada.`, actionDone: true };
+    }
+    return {
+      reply: String(res.erro ?? 'Não há nenhuma ação pendente aguardando confirmação.'),
+      actionDone: false,
+    };
+  }
+
+  if (/^(?:nao|cancela|cancelar)$/.test(norm)) {
+    const res = await window.cortana.cancelPendingAction();
+    return {
+      reply: res.cancelado
+        ? 'Ação pendente cancelada.'
+        : 'Não havia nenhuma ação pendente para cancelar.',
+      actionDone: Boolean(res.cancelado),
+    };
+  }
+
+  const waitMatch = /^(?:espera|esperar|aguarda|aguardar)\s+(\d+(?:[.,]\d+)?)\s*(?:s|seg|segundos?)?$/i.exec(
+    norm,
+  );
+  if (waitMatch) {
+    const sec = Math.max(0.2, Math.min(15, Number(waitMatch[1].replace(',', '.'))));
+    await new Promise((r) => setTimeout(r, Math.round(sec * 1000)));
+    return { reply: `Aguardei ${sec}s.`, actionDone: true };
+  }
+
+  const winCtrlMatch = /^(minimiza|minimizar|maximiza|maximizar|restaura|restaurar|foca|focar)\s+(?:a\s+janela\s+(?:do|da|de)\s+|o\s+|a\s+)?(.+)$/i.exec(
+    norm,
+  );
+  if (winCtrlMatch && !norm.includes('tudo')) {
+    const verb = winCtrlMatch[1];
+    const targetWin = winCtrlMatch[2].trim();
+    const acao = verb.startsWith('min')
+      ? 'minimizar'
+      : verb.startsWith('max')
+        ? 'maximizar'
+        : verb.startsWith('rest')
+          ? 'restaurar'
+          : 'focar';
+    const res = await window.cortana.controlarJanela(targetWin, acao);
+    return {
+      reply: res.ok
+        ? `Janela "${String(res.janela ?? targetWin)}" (${acao}) concluído.`
+        : String(res.erro ?? `Não encontrei janela "${targetWin}".`),
+      actionDone: Boolean(res.ok),
+    };
+  }
+
+  if (/\b(extrai o texto|extrair texto|le o erro|ler erro|copia o texto da tela)\b/.test(norm)) {
+    const res = await window.cortana.extrairTextoTela(undefined, true);
+    if (res.ok && typeof res.texto === 'string') {
+      return {
+        reply: `Texto extraído da tela (copiado para Ctrl+C):\n${res.texto.slice(0, 500)}`,
+        actionDone: true,
+      };
+    }
+    return { reply: String(res.erro ?? 'Não consegui extrair o texto da tela.'), actionDone: false };
+  }
+
+  if (/\b(meus emails|ler emails|ultimos emails|caixa de entrada|checar gmail|ver gmail|quantos emails)\b/.test(norm)) {
+    const res = await window.cortana.gmailListarEmails(undefined, 25);
+    if (!res.ok) {
+      return { reply: String(res.erro ?? 'Não consegui ler seus e-mails.'), actionDone: false };
+    }
+    const emails = Array.isArray(res.emails)
+      ? (res.emails as Array<{ de?: string; assunto?: string }>)
+      : [];
+    const totalNaCaixa =
+      typeof res.totalNaCaixa === 'number' ? res.totalNaCaixa : emails.length;
+    const naoLidos = typeof res.naoLidos === 'number' ? res.naoLidos : undefined;
+    if (emails.length === 0) {
+      return { reply: 'Nenhum e-mail encontrado na caixa de entrada do Gmail.', actionDone: true };
+    }
+    const header =
+      `Encontrei ${totalNaCaixa} e-mail(s) na caixa de entrada` +
+      (naoLidos !== undefined ? ` (${naoLidos} não lido(s))` : '') +
+      `:`;
+    return {
+      reply:
+        `${header}\n` +
+        emails
+          .slice(0, 10)
+          .map((e, i) => `${i + 1}. ${e.assunto ?? '(sem assunto)'} — ${e.de ?? ''}`)
+          .join('\n'),
+      actionDone: true,
+    };
+  }
+
+  if (/\b(eventos do google agenda|proximos eventos|minha agenda google|compromissos do google)\b/.test(norm)) {
+    const res = await window.cortana.agendaListarEventos(7, 6);
+    if (!res.ok) {
+      return { reply: String(res.erro ?? 'Não consegui consultar o Google Agenda.'), actionDone: false };
+    }
+    const eventos = Array.isArray(res.eventos)
+      ? (res.eventos as Array<{ titulo?: string; inicio?: string }>)
+      : [];
+    if (eventos.length === 0) {
+      return { reply: 'Nenhum compromisso encontrado nos próximos 7 dias.', actionDone: true };
+    }
+    return {
+      reply: eventos
+        .map((ev, i) => `${i + 1}. ${ev.titulo ?? 'Evento'} (${ev.inicio ?? ''})`)
+        .join('\n'),
+      actionDone: true,
+    };
+  }
+
+  const removeCalMatch =
+    /^(?:cortana\s+)?(?:remov(?:er|a)|apag(?:ar|ue)|exclu(?:ir|a)|delet(?:ar|e)|cancel(?:ar|e))\s+(?:o\s+|a\s+)?(?:evento|compromisso|reuniao)\s+["']?(.+?)["']?(?:\s+(?:do|na|da)\s+(?:google\s+)?agenda)?$/i.exec(
+      norm,
+    );
+  if (removeCalMatch) {
+    const targetTitle = removeCalMatch[1]
+      .replace(/\s+(?:do|na|da)\s+(?:google\s+)?agenda$/i, '')
+      .trim();
+    const res = await window.cortana.agendaRemoverEvento({ tituloOuId: targetTitle });
+    if (res.blockedBySafetyGate) {
+      return {
+        reply: `Confirme para remover: ${String(res.acaoPendente ?? targetTitle)}. Responda "sim" ou "não".`,
+        actionDone: true,
+      };
+    }
+    if (!res.ok) {
+      return { reply: String(res.erro ?? 'Não consegui remover o evento.'), actionDone: false };
+    }
+    return {
+      reply: `Evento removido do Google Agenda: ${String(res.titulo ?? targetTitle)}.`,
+      actionDone: true,
+    };
+  }
+
+  if (/\b(cria um meet|criar meet|criar reuniao meet|nova reuniao no meet|gera um meet)\b/.test(norm)) {
+    const res = await window.cortana.meetCriarReuniao({ titulo: 'Reunião Google Meet' });
+    if (!res.ok) {
+      return { reply: String(res.erro ?? 'Não consegui criar a reunião do Meet.'), actionDone: false };
+    }
+    return {
+      reply: `Reunião criada! Link (copiado para Ctrl+C): ${String(res.linkMeet ?? '')}`,
+      actionDone: true,
+    };
+  }
+
+  const inAppUiMatch = /^(?:no|na|em)\s+([a-z0-9çãõáéíóúâêô\s._-]{2,30}?)\s+((?:seleciona|selecionar|escolhe|escolher|clica|clicar|digita|digitar|escreve|escrever|manda|mandar|envia|enviar|fecha|fechar|preenche|preencher).+)$/i.exec(
+    text,
+  );
+  if (inAppUiMatch) {
+    const appName = inAppUiMatch[1].trim();
+    const uiTask = inAppUiMatch[2].trim();
+    const res = await window.cortana.operarPrograma(appName, uiTask);
+    if (res.blockedBySafetyGate) {
+      return {
+        reply: `Confirme para continuar: ${String(res.acaoPendente ?? uiTask)}. Responda "sim" ou "não".`,
+        actionDone: true,
+      };
+    }
+    return {
+      reply: res.ok
+        ? String(res.resultado ?? `Executei "${uiTask}" em ${appName}.`)
+        : String(res.erro ?? `Não consegui operar ${appName}.`),
+      actionDone: Boolean(res.ok),
     };
   }
 
@@ -311,6 +551,35 @@ export async function executeLocalCommand(
   if (copyMatch && copyMatch[1].trim()) {
     await window.cortana.copiarClipboard(copyMatch[1].trim());
     return { reply: 'Texto copiado para a área de transferência.', actionDone: true };
+  }
+
+  if (/\b(le o texto selecionado|texto selecionado|copia selecionado)\b/.test(norm)) {
+    const res = await window.cortana.lerTextoSelecionado();
+    const txt = typeof res.texto === 'string' ? res.texto : '';
+    return {
+      reply: txt ? `Texto selecionado: "${txt.slice(0, 350)}"` : 'Nenhum texto selecionado encontrado.',
+      actionDone: true,
+    };
+  }
+
+  if (/\b(tira um print|tirar print|captura a tela|screenshot|print da tela)\b/.test(norm)) {
+    const res = await window.cortana.tirarPrint(true, true);
+    if (res.ok) {
+      return {
+        reply: `Print salvo na Área de Trabalho${res.caminho ? ` (${String(res.caminho)})` : ''} e copiado para o Ctrl+V!`,
+        actionDone: true,
+      };
+    }
+    return { reply: String(res.erro ?? 'Não consegui tirar o print.'), actionDone: true };
+  }
+
+  const modeMatch = /^(?:ativa|ativar|inicia|iniciar|liga|ligar)?\s*(?:o\s+)?modo\s+(.+)$/i.exec(norm);
+  if (modeMatch && modeMatch[1].trim()) {
+    const res = await window.cortana.activateWorkMode(modeMatch[1].trim());
+    if (res.ok) {
+      return { reply: `Modo "${String(res.modo)}" ativado!`, actionDone: true };
+    }
+    return { reply: String(res.erro ?? 'Modo não encontrado.'), actionDone: true };
   }
 
   // 2. Hora, data e calculo matematico simples
@@ -739,10 +1008,113 @@ export async function executeLocalCommand(
     };
   }
 
+  // 11.5. Interacao direta na tela atual se pedir clique/selecao/digitacao sem nome de app
+  if (UI_INTERACTION_RE.test(norm)) {
+    const res = await window.cortana.operarPrograma(undefined, text);
+    if (res.blockedBySafetyGate) {
+      return {
+        reply: `Confirme para continuar: ${String(res.acaoPendente ?? text)}. Responda "sim" ou "não".`,
+        actionDone: true,
+      };
+    }
+    return {
+      reply: res.ok
+        ? String(res.resultado ?? 'Ação concluída na tela.')
+        : String(res.erro ?? 'Não consegui executar a interação na tela.'),
+      actionDone: Boolean(res.ok),
+    };
+  }
+
   // 12. Fallback amigavel em texto
   return {
     reply:
-      'Estou no Modo Texto Local (sem uso de IA). Você pode pedir em texto para abrir programas, navegadores, sites ou soluções (ex.: "abre o chrome", "abre youtube", "abre solução cortana", "pesquisa ...", "agenda").',
+      'Não consegui interpretar localmente sem IA. Tente comandos como "abre o chrome e seleciona o perfil ...", "abre o spotify e pausa a música", "ativa modo foco", "tira um print" ou "lê o texto selecionado".',
     actionDone: false,
   };
+}
+
+export async function executeChainedLocalCommand(
+  rawText: string,
+  assistantName = 'Cortana',
+  userName = '',
+): Promise<{ reply: string; actionDone: boolean }> {
+  const steps = splitChainedCommands(rawText);
+  if (steps.length <= 1) {
+    return executeLocalCommand(rawText, assistantName, userName);
+  }
+
+  // Caso clássico: "abre o chrome e seleciona o perfil X (e ...)"
+  const firstApp = extractOpenAppName(steps[0]);
+  const restText = steps.slice(1).join(' e depois ');
+  if (firstApp && UI_INTERACTION_RE.test(normalizeText(restText))) {
+    const res = await window.cortana.operarPrograma(firstApp, restText);
+    if (res.blockedBySafetyGate) {
+      return {
+        reply: `Confirme para continuar em ${firstApp}: ${String(res.acaoPendente ?? restText)}. Responda "sim" ou "não".`,
+        actionDone: true,
+      };
+    }
+    return {
+      reply: res.ok
+        ? String(res.resultado ?? `Abri/foquei ${firstApp} e executei: ${restText}.`)
+        : String(res.erro ?? `Falha ao operar ${firstApp}.`),
+      actionDone: Boolean(res.ok),
+    };
+  }
+
+  const summaries: string[] = [];
+  let anyDone = false;
+  for (let i = 0; i < steps.length; i += 1) {
+    const stepRes = await executeLocalCommand(steps[i], assistantName, userName);
+    if (stepRes.actionDone) anyDone = true;
+    summaries.push(`${i + 1}. ${stepRes.reply}`);
+  }
+
+  return {
+    reply: summaries.join('\n'),
+    actionDone: anyDone,
+  };
+}
+
+export async function executeTextModeCommand(
+  rawText: string,
+  history: Array<{ role: 'user' | 'assistant'; text: string }>,
+  assistantName = 'Cortana',
+  userName = '',
+): Promise<{ reply: string; actionDone: boolean; usedAi: boolean }> {
+  const original = rawText.trim();
+  if (!original) {
+    return {
+      reply: 'Digite uma mensagem ou comando para eu executar por aqui.',
+      actionDone: false,
+      usedAi: false,
+    };
+  }
+
+  const steps = splitChainedCommands(original);
+  const normSingle = normalizeText(stripConversationalFillers(original));
+
+  // Comandos determinísticos simples rodam localmente em 0ms sem gastar cota
+  if (steps.length <= 1 && isTrivialFastCommand(normSingle)) {
+    const local = await executeLocalCommand(original, assistantName, userName);
+    return { ...local, usedAi: false };
+  }
+
+  // Para comandos encadeados, perguntas ou ações complexas, tenta primeiro o Agente IA de Texto
+  if (window.cortana?.runTextAgent) {
+    try {
+      const aiRes = await window.cortana.runTextAgent(original, history);
+      if (aiRes.ok && aiRes.reply) {
+        return { reply: aiRes.reply, actionDone: true, usedAi: true };
+      }
+      if (!aiRes.fallbackToLocal && aiRes.erro) {
+        return { reply: aiRes.erro, actionDone: false, usedAi: true };
+      }
+    } catch {
+      // Cai para motor encadeado local abaixo
+    }
+  }
+
+  const chained = await executeChainedLocalCommand(original, assistantName, userName);
+  return { ...chained, usedAi: false };
 }

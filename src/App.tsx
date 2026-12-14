@@ -6,7 +6,8 @@ import { LocalChatPanel } from './components/LocalChatPanel';
 import { CortanaLiveClient } from './lib/geminiLive';
 import { getBrasiliaClock } from './lib/brasiliaTime';
 import { pickPersonalizedGreeting } from './lib/greetings';
-import { executeLocalCommand, type LocalChatMessage } from './lib/localFallback';
+import { executeTextModeCommand, type LocalChatMessage } from './lib/localFallback';
+import { WakeWordEngine } from './lib/wakeWord';
 import type {
   CortanaSettings,
   CortanaState,
@@ -24,6 +25,7 @@ export default function App() {
   const [localMode, setLocalMode] = useState(false);
   const [localInput, setLocalInput] = useState('');
   const [localBusy, setLocalBusy] = useState(false);
+  const [textAiPowered, setTextAiPowered] = useState(true);
   const [localMessages, setLocalMessages] = useState<LocalChatMessage[]>([]);
   const [settings, setSettings] = useState<CortanaSettings>({
     assistantName: 'Cortana',
@@ -32,6 +34,9 @@ export default function App() {
     orbColor: 'cyan',
     orbSize: 'medium',
     showCaptions: false,
+    startWithWindows: false,
+    wakeWordEnabled: false,
+    updateSource: '',
     onboardingCompleted: true,
   });
   const [transcript, setTranscript] = useState<TranscriptState>({
@@ -178,6 +183,25 @@ export default function App() {
       clientRef.current = null;
     };
   }, [showTemporaryNotice]);
+
+  useEffect(() => {
+    if (!settings.wakeWordEnabled || localMode || state !== 'idle') {
+      return;
+    }
+    const engine = new WakeWordEngine({
+      onWake: () => {
+        setErrorMessage(null);
+        void clientRef.current?.start({ greetOnConnect: true });
+      },
+      onErrorNotice: (msg) => {
+        showTemporaryNotice(msg);
+      },
+    });
+    engine.start(settings.assistantName);
+    return () => {
+      engine.stop();
+    };
+  }, [settings.wakeWordEnabled, settings.assistantName, localMode, state, showTemporaryNotice]);
 
   const toggleConversation = useCallback(() => {
     const client = clientRef.current;
@@ -360,7 +384,16 @@ export default function App() {
     setLocalInput('');
     appendLocalMessage('user', cmd);
     try {
-      const result = await executeLocalCommand(cmd, localMessagesRef.current, settingsRef.current.userName);
+      const recentHistory = localMessages
+        .slice(-8)
+        .map((m) => ({ role: m.role, text: m.text }));
+      const result = await executeTextModeCommand(
+        cmd,
+        recentHistory,
+        localMessagesRef.current,
+        settingsRef.current.userName,
+      );
+      setTextAiPowered(result.usedAi);
       appendLocalMessage('assistant', result.reply);
       setState('idle');
     } catch (err) {
@@ -395,7 +428,7 @@ export default function App() {
         {
           id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
           role: 'assistant',
-          text: `${personalized} (Modo Texto Local ativo — diga em texto o que quer abrir ou executar.)`,
+          text: `${personalized} (Modo Texto ativo — suporta ações encadeadas como "abre o chrome e seleciona o perfil..."!)`,
           timestamp: new Date().toISOString(),
         },
       ];
@@ -449,6 +482,7 @@ export default function App() {
           messages={localMessages}
           inputValue={localInput}
           busy={localBusy}
+          aiPowered={textAiPowered}
           assistantName={settings.assistantName}
           onInputChange={setLocalInput}
           onSubmit={(e) => void handleLocalSubmit(e)}

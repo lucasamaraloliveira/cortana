@@ -15,6 +15,7 @@ import {
   session,
   Tray,
 } from 'electron';
+import { GoogleGenAI } from '@google/genai';
 import { getBrasiliaClock } from './brasiliaTime';
 import {
   chromeAbrir,
@@ -24,6 +25,7 @@ import {
   chromeRolar,
   chromeTecla,
   chromeVoltar,
+  closeCortanaChrome,
   openCortanaChrome,
 } from './chromeService';
 import {
@@ -44,10 +46,12 @@ import {
   setPreferredApiKey,
   type CooldownKind,
 } from './keyPoolService';
-import { analisarTela, operarPrograma } from './computerUseService';
+import { analisarTela, extrairTextoTela, operarPrograma, tirarPrint } from './computerUseService';
 import {
   controlWindowByName,
+  disposeWinInputWorker,
   stripWindowCaptionAndFrame,
+  warmWinInputWorker,
   type WindowControlAction,
 } from './winInput';
 import {
@@ -68,6 +72,7 @@ import {
   markRoutineManualRun,
   startRoutineScheduler,
   toggleRoutine,
+  updateRoutine,
   type CreateRoutineInput,
   type RoutineExecutionPayload,
   type RoutineItem,
@@ -90,6 +95,8 @@ import {
   readNote,
   readSkill,
   saveNote,
+  saveSkill,
+  deleteSkill,
 } from './skillsNotesService';
 import {
   addAction,
@@ -98,16 +105,20 @@ import {
   clearActions,
   clearHistory,
   deleteMemory,
+  deleteWorkMode,
   getActions,
   getHistory,
   getMemories,
   getSettings,
+  getWorkModes,
+  saveWorkMode,
   searchPermanentMemory,
   updateAction,
   updateSettings,
   type ActionStatus,
   type CortanaSettings,
   type SourceCitation,
+  type WorkModeItem,
 } from './storageService';
 import {
   abrirNoNavegadorPadrao,
@@ -118,13 +129,32 @@ import {
   controlarMidia,
   copiarParaClipboard,
   lerClipboard,
+  lerTextoSelecionado,
   minimizarTudo,
   salvarArquivoDesktop,
   warmSystemCaches,
   type MediaControlAction,
   type VolumeControlAction,
 } from './systemService';
-import { createEphemeralToken } from './tokenService';
+import {
+  agendaCriarEvento,
+  agendaListarEventos,
+  agendaRemoverEvento,
+  cancelGoogleConnect,
+  connectGoogleAccount,
+  connectGoogleViaBrowser,
+  disconnectGoogleAccount,
+  getGoogleIntegrationStatus,
+  gmailEnviarEmail,
+  gmailListarEmails,
+  meetCriarReuniao,
+  saveGoogleOAuthCredentials,
+  setGoogleAppToggle,
+  type GoogleAppKey,
+} from './googleIntegrationService';
+import { createEphemeralToken, resolveGeminiApiKey } from './tokenService';
+import { runTextAgent } from './textAgentService';
+import { applyAppUpdate, checkForAppUpdate, type UpdateCheckResult } from './updaterService';
 import { pesquisarWeb } from './webSearchService';
 
 const WINDOW_WIDTH = 340;
@@ -237,10 +267,85 @@ const PROTOCOL_MIME_TYPES: Record<string, string> = {
 };
 
 let tray: Tray | null = null;
+const isAutostartLaunch = process.argv.includes('--autostart');
+let pendingAvailableUpdate: UpdateCheckResult | null = null;
+
+function applyStartWithWindows(enabled: boolean): void {
+  if (process.platform !== 'win32' && process.platform !== 'darwin') return;
+  try {
+    app.setLoginItemSettings({
+      openAtLogin: enabled,
+      args: ['--autostart'],
+    });
+  } catch (err) {
+    console.warn('[cortana] Não foi possível atualizar inicialização automática:', err);
+  }
+}
+
+async function executeWorkMode(nameOrId: string): Promise<Record<string, unknown>> {
+  const query = nameOrId.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const modes = getWorkModes();
+  const mode =
+    modes.find((m) => m.id.toLowerCase() === query) ??
+    modes.find((m) =>
+      m.name.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '') === query,
+    ) ??
+    modes.find((m) =>
+      m.name.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').includes(query),
+    );
+
+  if (!mode) {
+    return {
+      ok: false,
+      erro: `Modo "${nameOrId}" não encontrado. Modos disponíveis: ${modes.map((m) => m.name).join(', ')}.`,
+    };
+  }
+
+  const executed: string[] = [];
+  if (mode.minimizeOthers) {
+    await minimizarTudo();
+    executed.push('janelas minimizadas');
+  }
+  if (mode.muteAudio) {
+    await ajustarVolume('mutar', 1);
+    executed.push('áudio alternado');
+  }
+  for (const appName of mode.apps) {
+    const res = await abrirPrograma(appName);
+    if (res.ok) executed.push(`app: ${appName}`);
+  }
+  for (const url of mode.urls) {
+    const res = await abrirNoNavegadorPadrao(url);
+    if (res.ok) executed.push(`site: ${url}`);
+  }
+  for (const folder of mode.folders) {
+    const res = await abrirPasta(folder);
+    if (res.ok) executed.push(`pasta: ${folder}`);
+  }
+
+  return {
+    ok: true,
+    modo: mode.name,
+    acoesExecutadas: executed,
+  };
+}
 
 function refreshSystemTray(): void {
   if (!tray || tray.isDestroyed()) return;
   const assistantName = getSettings().assistantName || 'Cortana';
+  const modes = getWorkModes();
+  const modeSubmenu: Electron.MenuItemConstructorOptions[] =
+    modes.length > 0
+      ? modes.map((mode) => ({
+          label: mode.name,
+          click: () => {
+            void runTrackedTool('ativar_modo', `Ativando ${mode.name}`, () =>
+              executeWorkMode(mode.id),
+            );
+          },
+        }))
+      : [{ label: 'Nenhum modo configurado', enabled: false }];
+
   tray.setToolTip(`${assistantName} — Assistente de Voz`);
   const menu = Menu.buildFromTemplate([
     {
@@ -270,11 +375,27 @@ function refreshSystemTray(): void {
       },
     },
     {
+      label: 'Modos rápidos',
+      submenu: modeSubmenu,
+    },
+    {
       label: 'Abrir Painel',
       click: () => {
         openPanelWindow();
       },
     },
+    ...(pendingAvailableUpdate?.available && pendingAvailableUpdate.installerPath
+      ? [
+          {
+            label: 'Atualizar Cortana agora',
+            click: () => {
+              if (pendingAvailableUpdate?.installerPath) {
+                applyAppUpdate(pendingAvailableUpdate.installerPath, true);
+              }
+            },
+          } as Electron.MenuItemConstructorOptions,
+        ]
+      : []),
     { type: 'separator' },
     {
       label: `Sair de ${assistantName}`,
@@ -570,7 +691,7 @@ function createWindow(): BrowserWindow {
     fullscreenable: false,
     alwaysOnTop: true,
     skipTaskbar: true,
-    show: true,
+    show: !isAutostartLaunch,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -1030,6 +1151,25 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('cortana:open-skills-folder', () => openSkillsFolder());
 
+  ipcMain.handle(
+    'cortana:save-skill',
+    (_event, payload: { nome: string; conteudo: string }) => {
+      const res = saveSkill(String(payload?.nome ?? ''), String(payload?.conteudo ?? ''));
+      if (res.ok) {
+        broadcastToWindows('cortana:skills-updated', res.list);
+      }
+      return { ok: res.ok, list: res.list, erro: res.erro };
+    },
+  );
+
+  ipcMain.handle('cortana:delete-skill', (_event, id: string) => {
+    const res = deleteSkill(String(id ?? ''));
+    if (res.ok) {
+      broadcastToWindows('cortana:skills-updated', res.list);
+    }
+    return { ok: res.ok, list: res.list, erro: res.erro };
+  });
+
   ipcMain.handle('cortana:list-notes', () => listNotes());
 
   ipcMain.handle('cortana:read-note', (_event, name: string) => {
@@ -1085,6 +1225,30 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(
+    'cortana:update-routine',
+    (
+      _event,
+      payload: {
+        id: string;
+        patch: {
+          title?: string;
+          prompt?: string;
+          time?: string;
+          scheduleType?: 'daily' | 'once';
+          skillName?: string;
+          noteName?: string;
+        };
+      },
+    ) => {
+      const res = updateRoutine(String(payload?.id ?? ''), payload?.patch ?? {});
+      if (res.ok) {
+        broadcastToWindows('cortana:routines-updated', res.list);
+      }
+      return { ok: res.ok, list: res.list, erro: res.erro };
+    },
+  );
+
+  ipcMain.handle(
     'cortana:toggle-routine',
     (_event, payload: { idOrTitle: string; enabled?: boolean }) => {
       const res = toggleRoutine(String(payload?.idOrTitle ?? ''), payload?.enabled);
@@ -1129,6 +1293,9 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('cortana:update-settings', (_event, patch: Partial<CortanaSettings>) => {
     const updated = updateSettings(patch);
+    if (patch.startWithWindows !== undefined) {
+      applyStartWithWindows(updated.startWithWindows);
+    }
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.setTitle(updated.assistantName);
     }
@@ -1156,6 +1323,7 @@ function registerIpcHandlers(): void {
       if (panelWindow && !panelWindow.isDestroyed()) {
         panelWindow.setTitle(`${updated.assistantName} — Painel`);
       }
+      refreshSystemTray();
       broadcastToWindows('cortana:settings-updated', updated);
       if (onboardingWindow && !onboardingWindow.isDestroyed()) {
         onboardingWindow.close();
@@ -1473,12 +1641,351 @@ function registerIpcHandlers(): void {
     return runTrackedTool('minimizar_tudo', 'Mostrando área de trabalho', () => minimizarTudo());
   });
 
+  ipcMain.handle('cortana:ler-texto-selecionado', async () => {
+    return runTrackedTool('ler_texto_selecionado', 'Lendo texto selecionado', () =>
+      lerTextoSelecionado(),
+    );
+  });
+
+  ipcMain.handle(
+    'cortana:tirar-print',
+    async (_event, payload: { salvarDesktop?: boolean; copiarClipboard?: boolean }) => {
+      return runTrackedTool('tirar_print', 'Capturando print da tela', () =>
+        tirarPrint(
+          payload?.salvarDesktop !== false,
+          payload?.copiarClipboard !== false,
+          mainWindow,
+        ),
+      );
+    },
+  );
+
+  ipcMain.handle(
+    'cortana:extrair-texto-tela',
+    async (_event, payload: { alvo?: string; copiarClipboard?: boolean }) => {
+      return runTrackedTool('extrair_texto_tela', 'Extraindo texto da tela', () =>
+        extrairTextoTela(payload?.alvo, payload?.copiarClipboard !== false, mainWindow),
+      );
+    },
+  );
+
+  ipcMain.handle('cortana:list-work-modes', () => getWorkModes());
+
+  ipcMain.handle(
+    'cortana:save-work-mode',
+    (_event, mode: Omit<WorkModeItem, 'id'> & { id?: string }) => {
+      const list = saveWorkMode(mode);
+      refreshSystemTray();
+      broadcastToWindows('cortana:work-modes-updated', list);
+      return list;
+    },
+  );
+
+  ipcMain.handle('cortana:delete-work-mode', (_event, id: string) => {
+    const list = deleteWorkMode(String(id ?? ''));
+    refreshSystemTray();
+    broadcastToWindows('cortana:work-modes-updated', list);
+    return list;
+  });
+
+  ipcMain.handle('cortana:activate-work-mode', async (_event, nameOrId: string) => {
+    const target = String(nameOrId ?? '').trim();
+    return runTrackedTool('ativar_modo', `Ativando modo ${target}`, () =>
+      executeWorkMode(target),
+    );
+  });
+
+  ipcMain.handle(
+    'cortana:preview-voice',
+    async (
+      _event,
+      payload: { voiceName: string; assistantName?: string; userName?: string },
+    ) => {
+      const voiceName = String(payload?.voiceName || 'Aoede').trim();
+      const aiName = String(payload?.assistantName || 'Cortana').trim() || 'Cortana';
+      const userName = String(payload?.userName || '').trim();
+      const sampleText = userName
+        ? `Olá, ${userName}! Eu sou ${aiName}, e esta é uma prévia da minha voz.`
+        : `Olá! Eu sou ${aiName}, e esta é uma prévia da minha voz.`;
+
+      const apiKey = resolveGeminiApiKey();
+      if (!apiKey) {
+        return { ok: false, fallbackText: sampleText, erro: 'Sem chave Gemini configurada.' };
+      }
+
+      try {
+        const ai = new GoogleGenAI({ apiKey });
+        const response = await ai.models.generateContent({
+          model: 'gemini-2.5-flash-preview-tts',
+          contents: [{ role: 'user', parts: [{ text: sampleText }] }],
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: {
+                  voiceName,
+                },
+              },
+            },
+          },
+        });
+        const parts = response.candidates?.[0]?.content?.parts ?? [];
+        for (const part of parts) {
+          if (part.inlineData?.data) {
+            const mime = part.inlineData.mimeType || 'audio/L16;rate=24000';
+            const rateMatch = /rate=(\d+)/i.exec(mime);
+            const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+            return {
+              ok: true,
+              audioBase64: part.inlineData.data,
+              mimeType: mime,
+              sampleRate: Number.isFinite(sampleRate) && sampleRate > 0 ? sampleRate : 24000,
+              fallbackText: sampleText,
+            };
+          }
+        }
+        return { ok: false, fallbackText: sampleText, erro: 'Sem áudio retornado pelo modelo.' };
+      } catch (err) {
+        return {
+          ok: false,
+          fallbackText: sampleText,
+          erro: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+  );
+
   ipcMain.handle('cortana:pesquisar-web', async (_event, consulta: string) => {
     const cleaned = String(consulta ?? '');
     return runTrackedTool('pesquisar_web', `Pesquisando na web: ${cleaned.slice(0, 48)}`, () =>
       pesquisarWeb(cleaned),
     );
   });
+
+  ipcMain.handle(
+    'cortana:run-text-agent',
+    async (
+      _event,
+      payload: {
+        prompt: string;
+        history: Array<{ role: 'user' | 'assistant'; text: string }>;
+      },
+    ) => {
+      const prompt = String(payload?.prompt ?? '').trim();
+      const history = Array.isArray(payload?.history) ? payload.history : [];
+      return runTrackedTool(
+        'modo_texto_ia',
+        `Pensando: ${prompt.slice(0, 48)}`,
+        (updateStep) =>
+          runTextAgent({
+            prompt,
+            history,
+            onStep: updateStep,
+            anchorWindow: mainWindow,
+            activateWorkMode: executeWorkMode,
+            startClaudeCode: (nomeProjeto, pedido) =>
+              startClaudeCodeTask(nomeProjeto, pedido, {
+                onStep: (stepLabel, detail) => {
+                  const list = addAction({
+                    tool: 'claude_code',
+                    summary: stepLabel,
+                    detail,
+                    status: 'running',
+                  }).list;
+                  broadcastToWindows('cortana:actions-updated', list);
+                  setLiveCurrentAction({ summary: stepLabel, status: 'running' });
+                },
+                onComplete: (donePayload) => {
+                  const list = addAction({
+                    tool: 'claude_code',
+                    summary: donePayload.ok
+                      ? `Claude Code concluiu "${donePayload.projeto}"`
+                      : `Claude Code falhou em "${donePayload.projeto}"`,
+                    detail: donePayload.resumo ?? donePayload.erro,
+                    status: donePayload.ok ? 'success' : 'error',
+                  }).list;
+                  broadcastToWindows('cortana:actions-updated', list);
+                  setLiveCurrentAction(
+                    {
+                      summary: donePayload.ok
+                        ? `Site "${donePayload.projeto}" pronto!`
+                        : `Erro no Claude Code`,
+                      status: donePayload.ok ? 'success' : 'error',
+                    },
+                    4500,
+                  );
+                  if (mainWindow && !mainWindow.isDestroyed()) {
+                    mainWindow.webContents.send('cortana:claude-code-done', donePayload);
+                  }
+                },
+                onCancelled: (_jobId, projeto) => {
+                  setLiveCurrentAction(
+                    { summary: `Claude Code cancelado (${projeto})`, status: 'cancelled' },
+                    3500,
+                  );
+                },
+              }),
+          }) as unknown as Promise<Record<string, unknown>>,
+      );
+    },
+  );
+
+  ipcMain.handle('cortana:check-for-updates', async (_event, updateSource?: string) => {
+    const res = await checkForAppUpdate(updateSource);
+    pendingAvailableUpdate = res.available ? res : null;
+    refreshSystemTray();
+    if (res.available) {
+      broadcastToWindows('cortana:update-available', res);
+    }
+    return res;
+  });
+
+  ipcMain.handle(
+    'cortana:install-update',
+    (_event, payload: { installerPath: string; silent?: boolean }) => {
+      return applyAppUpdate(
+        String(payload?.installerPath ?? ''),
+        payload?.silent !== false,
+      );
+    },
+  );
+
+  // Integrações Google (OAuth 2.0 + Gmail, Agenda, Meet)
+  ipcMain.handle('cortana:google-status', () => getGoogleIntegrationStatus());
+
+  ipcMain.handle(
+    'cortana:google-save-credentials',
+    (_event, payload: { clientId: string; clientSecret?: string }) => {
+      const res = saveGoogleOAuthCredentials(
+        String(payload?.clientId ?? ''),
+        payload?.clientSecret,
+      );
+      broadcastToWindows('cortana:google-integration-updated', res.status);
+      return res;
+    },
+  );
+
+  ipcMain.handle('cortana:google-connect', async () => {
+    const res = await connectGoogleAccount();
+    broadcastToWindows('cortana:google-integration-updated', res.status);
+    return res;
+  });
+
+  ipcMain.handle('cortana:google-connect-browser', async () => {
+    const res = await connectGoogleViaBrowser();
+    broadcastToWindows('cortana:google-integration-updated', res.status);
+    if (res.ok && panelWindow && !panelWindow.isDestroyed()) {
+      panelWindow.focus();
+    }
+    return res;
+  });
+
+  ipcMain.handle('cortana:google-cancel-connect', () => {
+    cancelGoogleConnect();
+  });
+
+  ipcMain.handle('cortana:google-disconnect', async () => {
+    const res = await disconnectGoogleAccount();
+    broadcastToWindows('cortana:google-integration-updated', res.status);
+    return res;
+  });
+
+  ipcMain.handle(
+    'cortana:google-toggle-app',
+    (_event, payload: { appKey: GoogleAppKey; enabled: boolean }) => {
+      const appKey: GoogleAppKey =
+        payload?.appKey === 'gmail' || payload?.appKey === 'calendar' || payload?.appKey === 'meet'
+          ? payload.appKey
+          : 'gmail';
+      const res = setGoogleAppToggle(appKey, Boolean(payload?.enabled));
+      broadcastToWindows('cortana:google-integration-updated', res.status);
+      return res;
+    },
+  );
+
+  ipcMain.handle(
+    'cortana:gmail-listar-emails',
+    async (_event, payload: { consulta?: string; limite?: number }) => {
+      return runTrackedTool('gmail_listar_emails', 'Consultando e-mails no Gmail', () =>
+        gmailListarEmails(payload?.consulta, payload?.limite),
+      );
+    },
+  );
+
+  ipcMain.handle(
+    'cortana:gmail-enviar-email',
+    async (_event, payload: { para: string; assunto: string; corpo: string }) => {
+      return runTrackedTool(
+        'gmail_enviar_email',
+        `Preparando e-mail para ${payload?.para ?? ''}`,
+        () =>
+          gmailEnviarEmail(
+            String(payload?.para ?? ''),
+            String(payload?.assunto ?? ''),
+            String(payload?.corpo ?? ''),
+          ),
+      );
+    },
+  );
+
+  ipcMain.handle(
+    'cortana:agenda-listar-eventos',
+    async (_event, payload: { dias?: number; limite?: number }) => {
+      return runTrackedTool('agenda_listar_eventos', 'Consultando Google Agenda', () =>
+        agendaListarEventos(payload?.dias, payload?.limite),
+      );
+    },
+  );
+
+  ipcMain.handle(
+    'cortana:agenda-criar-evento',
+    async (
+      _event,
+      payload: {
+        titulo: string;
+        inicioIso: string;
+        fimIso?: string;
+        descricao?: string;
+        criarMeet?: boolean;
+      },
+    ) => {
+      return runTrackedTool(
+        'agenda_criar_evento',
+        `Agendando "${payload?.titulo ?? 'evento'}" no Google Agenda`,
+        () =>
+          agendaCriarEvento(
+            String(payload?.titulo ?? ''),
+            String(payload?.inicioIso ?? ''),
+            payload?.fimIso,
+            payload?.descricao,
+            Boolean(payload?.criarMeet),
+          ),
+      );
+    },
+  );
+
+  ipcMain.handle(
+    'cortana:agenda-remover-evento',
+    async (_event, payload: { tituloOuId: string; data?: string }) => {
+      return runTrackedTool(
+        'agenda_remover_evento',
+        `Removendo "${payload?.tituloOuId ?? 'evento'}" do Google Agenda`,
+        () => agendaRemoverEvento(String(payload?.tituloOuId ?? ''), payload?.data),
+      );
+    },
+  );
+
+  ipcMain.handle(
+    'cortana:meet-criar-reuniao',
+    async (
+      _event,
+      payload: { titulo?: string; inicioIso?: string; duracaoMinutos?: number },
+    ) => {
+      return runTrackedTool('meet_criar_reuniao', 'Criando reunião no Google Meet', () =>
+        meetCriarReuniao(payload?.titulo, payload?.inicioIso, payload?.duracaoMinutos),
+      );
+    },
+  );
 
   ipcMain.handle(
     'cortana:salvar-arquivo-desktop',
@@ -1605,8 +2112,10 @@ function registerIpcHandlers(): void {
     if (!isAutomatedTest && mainWindow && !mainWindow.isDestroyed()) {
       const currentSettings = getSettings();
       if (!currentSettings.onboardingCompleted) {
-        openOnboardingWindow();
-      } else if (!startupGreetingDispatched) {
+        if (!isAutostartLaunch) {
+          openOnboardingWindow();
+        }
+      } else if (!isAutostartLaunch && !startupGreetingDispatched) {
         startupGreetingDispatched = true;
         mainWindow.webContents.send('cortana:activate-with-greeting', getBrasiliaClock());
       }
@@ -1761,8 +2270,19 @@ if (!hasSingleInstanceLock) {
     ensureDefaultSkillsAndNotes();
     ensureProjectsDir();
     listMaskedKeys();
+    if (process.platform === 'win32') {
+      try {
+        const loginState = app.getLoginItemSettings();
+        if (loginState.openAtLogin && !getSettings().startWithWindows) {
+          updateSettings({ startWithWindows: true });
+        }
+      } catch {
+        // Ignora
+      }
+    }
     setTimeout(() => {
       warmSystemCaches();
+      warmWinInputWorker();
     }, 1200);
 
     if (process.env.CORTANA_SELF_TEST === '1') {
@@ -1789,6 +2309,16 @@ if (!hasSingleInstanceLock) {
 
     if (process.env.CORTANA_VERIFY_ROUTINES === '1') {
       void runRoutineAndPanelVerification();
+    } else if (!isAutomatedTest && app.isPackaged) {
+      setTimeout(() => {
+        void checkForAppUpdate().then((res) => {
+          if (res.available) {
+            pendingAvailableUpdate = res;
+            refreshSystemTray();
+            broadcastToWindows('cortana:update-available', res);
+          }
+        });
+      }, 6000);
     }
   });
 }
@@ -1798,6 +2328,9 @@ app.on('before-quit', () => {
 });
 
 app.on('will-quit', () => {
+  cancelGoogleConnect();
+  void closeCortanaChrome();
+  disposeWinInputWorker();
   if (tray && !tray.isDestroyed()) {
     tray.destroy();
     tray = null;

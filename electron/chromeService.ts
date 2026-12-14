@@ -5,8 +5,10 @@ import { execFile, spawn } from 'node:child_process';
 import { app } from 'electron';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
 import { getAbortSignal, isSensitiveText, requireConfirmation } from './safetyGate';
+import { controlWindowByName, listVisibleWindows } from './winInput';
 
 const CORTANA_CHROME_PORT = 9333;
+const CANDIDATE_CDP_PORTS = [CORTANA_CHROME_PORT, 9222];
 
 export interface ChromeElementInfo {
   numero: number;
@@ -23,7 +25,31 @@ export interface ChromeElementInfo {
 let browserInstance: Browser | null = null;
 let activePage: Page | null = null;
 let spawnedChromePid: number | null = null;
+let spawnedChromeIsHeadless = false;
+let headlessIdleTimer: NodeJS.Timeout | null = null;
+let hiddenOpsInFlight = 0;
+let headlessBootPromise: Promise<Browser> | null = null;
 let lastElementMap = new Map<number, ChromeElementInfo>();
+
+const HEADLESS_IDLE_MS = 2 * 60 * 1000;
+
+function clearHeadlessIdleTimer(): void {
+  if (headlessIdleTimer) {
+    clearTimeout(headlessIdleTimer);
+    headlessIdleTimer = null;
+  }
+}
+
+function scheduleHeadlessIdleClose(): void {
+  clearHeadlessIdleTimer();
+  if (!spawnedChromeIsHeadless || hiddenOpsInFlight > 0) return;
+  headlessIdleTimer = setTimeout(() => {
+    headlessIdleTimer = null;
+    if (spawnedChromeIsHeadless && hiddenOpsInFlight === 0) {
+      void closeCortanaChrome();
+    }
+  }, HEADLESS_IDLE_MS);
+}
 
 function getChromeProfileDir(): string {
   return path.join(app.getPath('userData'), 'cortana-chrome-profile');
@@ -164,7 +190,16 @@ function findMatchingTab(pages: Page[], targetUrl: string): Page | null {
   return null;
 }
 
-async function ensureConnectedPage(initialUrl?: string): Promise<Page> {
+async function ensureConnectedPage(
+  initialUrl?: string,
+  allowLaunchAlongsideUserChrome = false,
+): Promise<Page> {
+  // Se o processo atual for headless (invisível) e foi solicitada uma aba visível,
+  // encerra o worker headless para abrir a janela real na porta do perfil da Cortana.
+  if (spawnedChromeIsHeadless) {
+    await closeCortanaChrome();
+  }
+
   if (browserInstance?.isConnected()) {
     const contexts = browserInstance.contexts();
     const ctx = contexts[0];
@@ -182,52 +217,77 @@ async function ensureConnectedPage(initialUrl?: string): Promise<Page> {
   activePage = null;
 
   const cdpReadyAlready = await isCdpPortOpen(CORTANA_CHROME_PORT);
+  let activePort = CORTANA_CHROME_PORT;
   if (!cdpReadyAlready) {
-    const chromePath = findInstalledChrome();
-    if (!chromePath) {
-      throw new Error('Google Chrome não encontrado instalado neste PC.');
-    }
-
-    const profileDir = getChromeProfileDir();
-    fs.mkdirSync(profileDir, { recursive: true });
-    markProfileExitedCleanly(profileDir);
-
-    let safeInitialUrl = 'https://www.google.com';
-    if (initialUrl) {
-      try {
-        safeInitialUrl = normalizeUrl(initialUrl);
-      } catch {
-        safeInitialUrl = 'https://www.google.com';
+    // Verifica também se o usuário abriu Chrome com --remote-debugging-port=9222
+    const altPortOpen = await isCdpPortOpen(CANDIDATE_CDP_PORTS[1]);
+    if (altPortOpen) {
+      activePort = CANDIDATE_CDP_PORTS[1];
+    } else {
+      if (!allowLaunchAlongsideUserChrome) {
+        // Se o Google Chrome normal do usuário já estiver aberto na barra de tarefas,
+        // NÃO abre um segundo navegador nem outra guia — foca o Chrome existente e orienta usar operar_programa.
+        const visibleWindows = await listVisibleWindows();
+        const existingChrome = visibleWindows.find((w) => {
+          const proc = w.processName.toLowerCase();
+          const title = w.title.toLowerCase();
+          return proc === 'chrome' || title.includes('google chrome');
+        });
+        if (existingChrome) {
+          await controlWindowByName(existingChrome.processName || existingChrome.title, 'focar');
+          throw new Error(
+            `CHROME_ALREADY_OPEN:${existingChrome.title || 'Google Chrome'}`,
+          );
+        }
       }
-    }
 
-    const args = [
-      `--user-data-dir=${profileDir}`,
-      '--remote-debugging-address=127.0.0.1',
-      `--remote-debugging-port=${CORTANA_CHROME_PORT}`,
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--disable-session-crashed-bubble',
-      '--hide-crash-restore-bubble',
-      '--new-window',
-      safeInitialUrl,
-    ];
+      const chromePath = findInstalledChrome();
+      if (!chromePath) {
+        throw new Error('Google Chrome não encontrado instalado neste PC.');
+      }
 
-    const child = spawn(chromePath, args, {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: false,
-    });
-    spawnedChromePid = child.pid ?? null;
-    child.unref();
+      const profileDir = getChromeProfileDir();
+      fs.mkdirSync(profileDir, { recursive: true });
+      markProfileExitedCleanly(profileDir);
 
-    const ready = await waitForCdp(CORTANA_CHROME_PORT, 12_000);
-    if (!ready) {
-      throw new Error('O Chrome da Cortana demorou para responder na porta de controle.');
+      let safeInitialUrl = 'https://www.google.com';
+      if (initialUrl) {
+        try {
+          safeInitialUrl = normalizeUrl(initialUrl);
+        } catch {
+          safeInitialUrl = 'https://www.google.com';
+        }
+      }
+
+      const args = [
+        `--user-data-dir=${profileDir}`,
+        '--remote-debugging-address=127.0.0.1',
+        `--remote-debugging-port=${CORTANA_CHROME_PORT}`,
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--disable-session-crashed-bubble',
+        '--hide-crash-restore-bubble',
+        '--new-window',
+        safeInitialUrl,
+      ];
+
+      const child = spawn(chromePath, args, {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: false,
+      });
+      spawnedChromePid = child.pid ?? null;
+      spawnedChromeIsHeadless = false;
+      child.unref();
+
+      const ready = await waitForCdp(CORTANA_CHROME_PORT, 12_000);
+      if (!ready) {
+        throw new Error('O Chrome da Cortana demorou para responder na porta de controle.');
+      }
     }
   }
 
-  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${CORTANA_CHROME_PORT}`);
+  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${activePort}`);
   browser.on('disconnected', () => {
     browserInstance = null;
     activePage = null;
@@ -277,6 +337,123 @@ function assertNotAborted(): void {
   }
 }
 
+async function getOrBootHiddenProfileBrowser(): Promise<Browser> {
+  if (browserInstance?.isConnected()) {
+    return browserInstance;
+  }
+  if (headlessBootPromise) {
+    return headlessBootPromise;
+  }
+
+  headlessBootPromise = (async () => {
+    const cdpOpen = await isCdpPortOpen(CORTANA_CHROME_PORT);
+    if (!cdpOpen) {
+      const chromePath = findInstalledChrome();
+      if (!chromePath) {
+        throw new Error('Google Chrome não encontrado instalado neste PC.');
+      }
+
+      const profileDir = getChromeProfileDir();
+      fs.mkdirSync(profileDir, { recursive: true });
+      markProfileExitedCleanly(profileDir);
+
+      const args = [
+        `--user-data-dir=${profileDir}`,
+        '--headless=new',
+        '--disable-gpu',
+        '--window-size=1280,900',
+        '--remote-debugging-address=127.0.0.1',
+        `--remote-debugging-port=${CORTANA_CHROME_PORT}`,
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--disable-session-crashed-bubble',
+        '--hide-crash-restore-bubble',
+        'about:blank',
+      ];
+
+      const child = spawn(chromePath, args, {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      spawnedChromePid = child.pid ?? null;
+      spawnedChromeIsHeadless = true;
+      child.unref();
+
+      const ready = await waitForCdp(CORTANA_CHROME_PORT, 12_000);
+      if (!ready) {
+        await closeCortanaChrome();
+        throw new Error('O navegador em segundo plano da Cortana demorou para responder.');
+      }
+    }
+
+    const browser = await chromium.connectOverCDP(`http://127.0.0.1:${CORTANA_CHROME_PORT}`);
+    browser.on('disconnected', () => {
+      browserInstance = null;
+      activePage = null;
+    });
+    browserInstance = browser;
+    return browser;
+  })();
+
+  try {
+    return await headlessBootPromise;
+  } finally {
+    headlessBootPromise = null;
+  }
+}
+
+export async function runInHiddenCortanaProfileTab<T>(
+  targetUrl: string,
+  task: (page: Page) => Promise<T>,
+): Promise<T> {
+  const safeUrl = normalizeUrl(targetUrl);
+  hiddenOpsInFlight += 1;
+  clearHeadlessIdleTimer();
+
+  let tempPage: Page | null = null;
+  try {
+    const browser = await getOrBootHiddenProfileBrowser();
+    const contexts = browser.contexts();
+    const context = contexts[0] ?? (await browser.newContext());
+    tempPage = await context.newPage();
+    await tempPage.goto(safeUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+    return await task(tempPage);
+  } finally {
+    if (tempPage && !tempPage.isClosed()) {
+      await tempPage.close().catch(() => {});
+    }
+    hiddenOpsInFlight = Math.max(0, hiddenOpsInFlight - 1);
+    scheduleHeadlessIdleClose();
+  }
+}
+
+export async function openOrReuseCortanaProfileTab(targetUrl: string): Promise<Page> {
+  const safeUrl = normalizeUrl(targetUrl);
+  const page = await ensureConnectedPage(safeUrl, true);
+  const ctx = page.context();
+  const existing = findMatchingTab(ctx.pages(), safeUrl);
+  if (existing) {
+    activePage = existing;
+    await existing.bringToFront().catch(() => {});
+    if (existing.url() === 'about:blank') {
+      await existing.goto(safeUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+    }
+    return existing;
+  }
+
+  const targetPage =
+    page.url() === 'about:blank' || page.url().startsWith('https://www.google.com')
+      ? page
+      : await ctx.newPage();
+  activePage = targetPage;
+  await targetPage.bringToFront().catch(() => {});
+  if (targetPage.url().replace(/\/+$/, '') !== safeUrl.replace(/\/+$/, '')) {
+    await targetPage.goto(safeUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+  }
+  return targetPage;
+}
+
 export async function openCortanaChrome(url?: string): Promise<Record<string, unknown>> {
   const page = await ensureConnectedPage(url);
   if (url && page.url() === 'about:blank') {
@@ -291,6 +468,8 @@ export async function openCortanaChrome(url?: string): Promise<Record<string, un
 }
 
 export async function closeCortanaChrome(): Promise<void> {
+  clearHeadlessIdleTimer();
+  spawnedChromeIsHeadless = false;
   try {
     if (browserInstance?.isConnected()) {
       await browserInstance.close();
@@ -313,9 +492,62 @@ export async function closeCortanaChrome(): Promise<void> {
   }
 }
 
+export async function clearCortanaChromeGoogleSession(): Promise<void> {
+  await closeCortanaChrome();
+  await new Promise((r) => setTimeout(r, 300));
+
+  const profileDir = getChromeProfileDir();
+  const filesToDelete = [
+    path.join(profileDir, 'Default', 'Network', 'Cookies'),
+    path.join(profileDir, 'Default', 'Network', 'Cookies-journal'),
+    path.join(profileDir, 'Default', 'Cookies'),
+    path.join(profileDir, 'Default', 'Cookies-journal'),
+  ];
+  const dirsToDelete = [
+    path.join(profileDir, 'Default', 'Sessions'),
+    path.join(profileDir, 'Default', 'Session Storage'),
+  ];
+
+  for (const filePath of filesToDelete) {
+    try {
+      if (fs.existsSync(filePath)) {
+        fs.unlinkSync(filePath);
+      }
+    } catch {
+      // Ignora arquivo em uso ou inexistente
+    }
+  }
+  for (const dirPath of dirsToDelete) {
+    try {
+      if (fs.existsSync(dirPath)) {
+        fs.rmSync(dirPath, { recursive: true, force: true });
+      }
+    } catch {
+      // Ignora pasta em uso ou inexistente
+    }
+  }
+}
+
 export async function chromeLer(): Promise<Record<string, unknown>> {
   assertNotAborted();
-  const page = await ensureConnectedPage();
+  let page: Page;
+  try {
+    page = await ensureConnectedPage();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.startsWith('CHROME_ALREADY_OPEN:')) {
+      const winTitle = msg.slice('CHROME_ALREADY_OPEN:'.length);
+      return {
+        ok: false,
+        chromeJaAbertoSemCdp: true,
+        janelaChrome: winTitle,
+        erro:
+          `O Google Chrome já está aberto ("${winTitle}") sem porta de depuração. ` +
+          'NÃO abra outro navegador nem outra guia. Chame operar_programa(programa="chrome", tarefa="...") para analisar as guias já abertas e executar a ação diretamente nessa janela.',
+      };
+    }
+    throw err;
+  }
   await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
 
   const snapshot = await page.evaluate(() => {
@@ -451,7 +683,24 @@ export async function chromeAbrir(url: string): Promise<Record<string, unknown>>
       erro: err instanceof Error ? err.message : 'Endereço inválido.',
     };
   }
-  const page = await ensureConnectedPage(targetUrl);
+  let page: Page;
+  try {
+    page = await ensureConnectedPage(targetUrl);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.startsWith('CHROME_ALREADY_OPEN:')) {
+      const winTitle = msg.slice('CHROME_ALREADY_OPEN:'.length);
+      return {
+        ok: false,
+        chromeJaAbertoSemCdp: true,
+        janelaChrome: winTitle,
+        erro:
+          `O Google Chrome já está aberto ("${winTitle}") sem porta de depuração. ` +
+          'NÃO abra outro navegador nem outra guia para este site. Chame operar_programa(programa="chrome", tarefa="...") para analisar as guias já abertas na janela do Chrome (ex.: WhatsApp) e executar a ação diretamente nela.',
+      };
+    }
+    throw err;
+  }
   const existingTab = findMatchingTab(page.context().pages(), targetUrl);
   if (existingTab) {
     activePage = existingTab;

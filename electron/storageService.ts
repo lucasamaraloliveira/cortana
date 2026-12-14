@@ -68,7 +68,20 @@ export interface CortanaSettings {
   orbColor: OrbColorTheme;
   orbSize: OrbSizeOption;
   showCaptions: boolean;
+  startWithWindows: boolean;
+  wakeWordEnabled: boolean;
+  updateSource: string;
   onboardingCompleted: boolean;
+}
+
+export interface WorkModeItem {
+  id: string;
+  name: string;
+  apps: string[];
+  urls: string[];
+  folders: string[];
+  minimizeOthers: boolean;
+  muteAudio: boolean;
 }
 
 const DEFAULT_SETTINGS: CortanaSettings = {
@@ -78,8 +91,41 @@ const DEFAULT_SETTINGS: CortanaSettings = {
   orbColor: 'cyan',
   orbSize: 'medium',
   showCaptions: false,
+  startWithWindows: false,
+  wakeWordEnabled: false,
+  updateSource: '',
   onboardingCompleted: false,
 };
+
+const DEFAULT_WORK_MODES: WorkModeItem[] = [
+  {
+    id: 'modo-trabalho',
+    name: 'Modo Trabalho',
+    apps: ['chrome', 'vscode'],
+    urls: [],
+    folders: [],
+    minimizeOthers: false,
+    muteAudio: false,
+  },
+  {
+    id: 'modo-foco',
+    name: 'Modo Foco',
+    apps: [],
+    urls: [],
+    folders: [],
+    minimizeOthers: true,
+    muteAudio: true,
+  },
+  {
+    id: 'modo-dev',
+    name: 'Modo Dev',
+    apps: ['vscode', 'terminal'],
+    urls: ['https://github.com'],
+    folders: [],
+    minimizeOthers: false,
+    muteAudio: false,
+  },
+];
 
 const VALID_COLORS = new Set<OrbColorTheme>(['cyan', 'violet', 'emerald', 'amber']);
 const VALID_SIZES = new Set<OrbSizeOption>(['small', 'medium', 'large']);
@@ -490,6 +536,18 @@ export function getSettings(): CortanaSettings {
       orbSize: raw.orbSize && VALID_SIZES.has(raw.orbSize) ? raw.orbSize : DEFAULT_SETTINGS.orbSize,
       showCaptions:
         typeof raw.showCaptions === 'boolean' ? raw.showCaptions : DEFAULT_SETTINGS.showCaptions,
+      startWithWindows:
+        typeof raw.startWithWindows === 'boolean'
+          ? raw.startWithWindows
+          : DEFAULT_SETTINGS.startWithWindows,
+      wakeWordEnabled:
+        typeof raw.wakeWordEnabled === 'boolean'
+          ? raw.wakeWordEnabled
+          : DEFAULT_SETTINGS.wakeWordEnabled,
+      updateSource:
+        typeof raw.updateSource === 'string'
+          ? raw.updateSource.trim().slice(0, 300)
+          : DEFAULT_SETTINGS.updateSource,
       onboardingCompleted:
         typeof raw.onboardingCompleted === 'boolean'
           ? raw.onboardingCompleted
@@ -522,6 +580,18 @@ export function updateSettings(patch: Partial<CortanaSettings>): CortanaSettings
       patch.orbSize && VALID_SIZES.has(patch.orbSize) ? patch.orbSize : current.orbSize,
     showCaptions:
       typeof patch.showCaptions === 'boolean' ? patch.showCaptions : current.showCaptions,
+    startWithWindows:
+      typeof patch.startWithWindows === 'boolean'
+        ? patch.startWithWindows
+        : current.startWithWindows,
+    wakeWordEnabled:
+      typeof patch.wakeWordEnabled === 'boolean'
+        ? patch.wakeWordEnabled
+        : current.wakeWordEnabled,
+    updateSource:
+      typeof patch.updateSource === 'string'
+        ? patch.updateSource.trim().slice(0, 300)
+        : current.updateSource,
     onboardingCompleted:
       typeof patch.onboardingCompleted === 'boolean'
         ? patch.onboardingCompleted
@@ -536,4 +606,74 @@ export function updateSettings(patch: Partial<CortanaSettings>): CortanaSettings
     console.error('[cortana] Erro ao salvar settings.json:', err);
   }
   return next;
+}
+
+function getWorkModesPath(): string {
+  return path.join(app.getPath('userData'), 'workModes.json');
+}
+
+function sanitizeStringList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((item) => (typeof item === 'string' ? item.trim() : ''))
+    .filter((item) => item.length > 0)
+    .slice(0, 20);
+}
+
+export function getWorkModes(): WorkModeItem[] {
+  const filePath = getWorkModesPath();
+  if (!fs.existsSync(filePath)) {
+    writeJsonArray(filePath, DEFAULT_WORK_MODES);
+    return DEFAULT_WORK_MODES.map((m) => ({ ...m }));
+  }
+  const raw = readJsonArray<WorkModeItem>(filePath);
+  return raw
+    .filter((item) => typeof item?.id === 'string' && typeof item?.name === 'string')
+    .map((item) => ({
+      id: item.id,
+      name: item.name.trim(),
+      apps: sanitizeStringList(item.apps),
+      urls: sanitizeStringList(item.urls),
+      folders: sanitizeStringList(item.folders),
+      minimizeOthers: Boolean(item.minimizeOthers),
+      muteAudio: Boolean(item.muteAudio),
+    }));
+}
+
+export function saveWorkMode(
+  input: Omit<WorkModeItem, 'id'> & { id?: string },
+): WorkModeItem[] {
+  const list = getWorkModes();
+  const name = (input.name ?? '').trim().slice(0, 50) || 'Novo Modo';
+  const id =
+    (input.id ?? '').trim() ||
+    name
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') ||
+    crypto.randomUUID();
+
+  const item: WorkModeItem = {
+    id,
+    name,
+    apps: sanitizeStringList(input.apps),
+    urls: sanitizeStringList(input.urls),
+    folders: sanitizeStringList(input.folders),
+    minimizeOthers: Boolean(input.minimizeOthers),
+    muteAudio: Boolean(input.muteAudio),
+  };
+
+  const idx = list.findIndex((m) => m.id === id);
+  const updated = idx >= 0 ? list.map((m, i) => (i === idx ? item : m)) : [...list, item];
+  writeJsonArray(getWorkModesPath(), updated);
+  return updated;
+}
+
+export function deleteWorkMode(id: string): WorkModeItem[] {
+  const list = getWorkModes();
+  const updated = list.filter((m) => m.id !== id);
+  writeJsonArray(getWorkModesPath(), updated);
+  return updated;
 }

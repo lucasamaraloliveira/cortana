@@ -10,6 +10,9 @@
     "build": "npm run build:renderer && npm run build:electron",
     "cortana": "npm run build && electron .",
     "build:exe": "npm run build && electron-builder --win portable",
+    "build:installer": "npm run build && electron-builder --win nsis",
+    "build:all": "npm run build && electron-builder --win nsis portable",
+    "update:installed": "node scripts/update-installed.mjs",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit"
   },
   "dependencies": {
@@ -61,8 +64,22 @@
           ]
         }
       ],
-      "icon": "build/icon.ico",
+      "icon": "build/icon.ico"
+    },
+    "portable": {
       "artifactName": "Cortana.exe"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Cortana",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "include": "build/installer.nsh",
+      "artifactName": "Cortana-Setup.exe"
     }
   }
 }

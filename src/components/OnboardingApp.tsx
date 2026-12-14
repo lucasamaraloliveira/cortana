@@ -1,5 +1,7 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { playVoicePreview } from '../lib/voicePreview';
 import { VOICE_OPTIONS } from '../lib/voices';
+import { CustomSelect } from './CustomSelect';
 
 type NameChoiceMode = 'default' | 'custom';
 
@@ -34,6 +36,7 @@ export function OnboardingApp() {
   const [nameTouched, setNameTouched] = useState(false);
   const [nameError, setNameError] = useState<string | null>(null);
   const [voiceName, setVoiceName] = useState('Aoede');
+  const [testingVoice, setTestingVoice] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -281,20 +284,32 @@ export function OnboardingApp() {
             >
               3. Escolha a voz de {effectivePreviewName}
             </label>
-            <select
-              id={voiceSelectId}
-              name="voiceName"
-              value={voiceName}
-              aria-describedby={voiceHelpId}
-              onChange={(e) => setVoiceName(e.target.value)}
-              className="mt-2 w-full rounded-xl border border-white/15 bg-slate-950 px-3 py-2.5 text-sm text-slate-100 outline-none focus:border-cyan-400 cursor-pointer"
-            >
-              {VOICE_OPTIONS.map((v) => (
-                <option key={v.value} value={v.value}>
-                  {v.label}
-                </option>
-              ))}
-            </select>
+            <div className="mt-2 flex items-center gap-2">
+              <CustomSelect
+                id={voiceSelectId}
+                name="voiceName"
+                value={voiceName}
+                options={VOICE_OPTIONS.map((v) => ({ value: v.value, label: v.label }))}
+                ariaDescribedBy={voiceHelpId}
+                onChange={(val) => setVoiceName(val)}
+                className="flex-1"
+              />
+              <button
+                type="button"
+                disabled={testingVoice}
+                onClick={async () => {
+                  setTestingVoice(true);
+                  try {
+                    await playVoicePreview(voiceName, effectivePreviewName, userName);
+                  } finally {
+                    setTestingVoice(false);
+                  }
+                }}
+                className="shrink-0 rounded-xl border border-cyan-400/40 bg-cyan-500/15 px-3 py-2.5 text-xs font-semibold text-cyan-100 hover:bg-cyan-500/25 disabled:opacity-60 cursor-pointer"
+              >
+                {testingVoice ? 'Ouvindo...' : 'Testar voz'}
+              </button>
+            </div>
             <p id={voiceHelpId} className="mt-1.5 text-[11px] text-slate-400">
               Perfil selecionado: <span className="text-slate-200">{selectedVoice.profile}</span>. Você
               poderá ajustar nome e voz depois em Painel → Ajustes.

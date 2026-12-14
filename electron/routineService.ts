@@ -222,6 +222,59 @@ export function deleteRoutine(idOrTitle: string): {
   return { ok: true, deletedId: removed.id, list };
 }
 
+export function updateRoutine(
+  id: string,
+  patch: {
+    title?: string;
+    prompt?: string;
+    time?: string;
+    scheduleType?: 'daily' | 'once';
+    skillName?: string;
+    noteName?: string;
+  },
+): { ok: boolean; routine?: RoutineItem; list: RoutineItem[]; erro?: string } {
+  const list = readRoutinesFile();
+  const idx = list.findIndex((r) => r.id === id);
+  if (idx < 0) {
+    return { ok: false, list, erro: 'Rotina não encontrada.' };
+  }
+
+  const current = list[idx];
+  let nextTime = current.time;
+  if (patch.time !== undefined) {
+    const normalized = normalizeRoutineTime(patch.time);
+    if (!normalized) {
+      return {
+        ok: false,
+        list,
+        erro: `Horário inválido: "${patch.time}". Informe no formato HH:MM.`,
+      };
+    }
+    nextTime = normalized;
+  }
+
+  const nextScheduleType: 'daily' | 'once' =
+    patch.scheduleType === 'once' || patch.scheduleType === 'daily'
+      ? patch.scheduleType
+      : current.scheduleType;
+
+  const updated: RoutineItem = {
+    ...current,
+    title: patch.title !== undefined ? patch.title.trim() || current.title : current.title,
+    prompt: patch.prompt !== undefined ? patch.prompt.trim() || current.prompt : current.prompt,
+    time: nextTime,
+    scheduleType: nextScheduleType,
+    skillName:
+      patch.skillName !== undefined ? patch.skillName.trim() || undefined : current.skillName,
+    noteName:
+      patch.noteName !== undefined ? patch.noteName.trim() || undefined : current.noteName,
+  };
+
+  list[idx] = updated;
+  writeRoutinesFile(list);
+  return { ok: true, routine: updated, list };
+}
+
 export function getRoutineById(id: string): RoutineItem | null {
   return readRoutinesFile().find((r) => r.id === id) ?? null;
 }

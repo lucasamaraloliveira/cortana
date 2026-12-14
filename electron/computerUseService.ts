@@ -1,4 +1,6 @@
-import { BrowserWindow, desktopCapturer, screen } from 'electron';
+import fs from 'node:fs';
+import path from 'node:path';
+import { app, BrowserWindow, clipboard, desktopCapturer, nativeImage, screen } from 'electron';
 import {
   Environment,
   GoogleGenAI,
@@ -39,6 +41,9 @@ const SCREEN_VISION_MODEL_CHAIN = [
   'gemini-2.5-flash',
 ];
 
+let cachedComputerUseModelIdx = 0;
+let cachedVisionModelIdx = 0;
+
 const MAX_STEPS = 14;
 
 interface CandidateKey {
@@ -70,7 +75,7 @@ async function captureDisplayImageBase64(
   const scale = targetDisplay.scaleFactor || 1;
   const physW = Math.max(1, Math.round(targetDisplay.size.width * scale));
   const physH = Math.max(1, Math.round(targetDisplay.size.height * scale));
-  const ratio = Math.min(1, 1440 / physW, 900 / physH);
+  const ratio = Math.min(1, 1280 / physW, 800 / physH);
   const width = Math.max(1, Math.round(physW * ratio));
   const height = Math.max(1, Math.round(physH * ratio));
 
@@ -84,7 +89,7 @@ async function captureDisplayImageBase64(
   }
 
   const chosen = sources.find((s) => s.display_id === String(targetDisplay.id)) ?? sources[0];
-  const buffer = format === 'png' ? chosen.thumbnail.toPNG() : chosen.thumbnail.toJPEG(80);
+  const buffer = format === 'png' ? chosen.thumbnail.toPNG() : chosen.thumbnail.toJPEG(82);
   if (!buffer || buffer.length === 0) {
     throw new Error('Falha ao codificar imagem da tela.');
   }
@@ -101,8 +106,8 @@ async function captureDisplayImageBase64(
   };
 }
 
-async function capturePrimaryScreenPngBase64(): Promise<string> {
-  const capture = await captureDisplayImageBase64(screen.getPrimaryDisplay(), 'png');
+async function capturePrimaryScreenJpegBase64(): Promise<string> {
+  const capture = await captureDisplayImageBase64(screen.getPrimaryDisplay(), 'jpeg');
   return capture.base64;
 }
 
@@ -387,13 +392,15 @@ export async function analisarTela(
   ];
 
   try {
-    const { response } = await callWithModelAndKeyFallback(
+    const callRes = await callWithModelAndKeyFallback(
       candidateKeys,
       SCREEN_VISION_MODEL_CHAIN,
       0,
-      0,
+      cachedVisionModelIdx,
       contents,
     );
+    cachedVisionModelIdx = callRes.modelIdx;
+    const response = callRes.response;
     const descricao = response.text?.trim() || 'Não foi possível extrair detalhes visuais da tela.';
     return {
       ok: true,
@@ -481,7 +488,12 @@ export async function operarPrograma(
           .join(' | ')
       : 'nenhuma outra janela visível';
 
-  let initialScreenshot = await capturePrimaryScreenPngBase64();
+  let initialScreenshot = await capturePrimaryScreenJpegBase64();
+
+  const isBrowserTarget =
+    /\b(chrome|google chrome|edge|msedge|firefox|brave|opera|navegador)\b/i.test(
+      `${programa ?? ''} ${tarefa}`,
+    );
 
   const contents: Content[] = [
     {
@@ -494,13 +506,16 @@ export async function operarPrograma(
             (focusedExistingApp
               ? 'O aplicativo já está aberto e focado na tela; interaja diretamente com essa janela e NUNCA abra uma nova instância ou clique em atalhos da Área de Trabalho/Menu Iniciar para reabri-lo.\n'
               : 'REGRA CRÍTICA: Analise o que já está aberto na tela e na barra de tarefas. Se o aplicativo já estiver aberto, clique na janela ou no ícone da barra de tarefas para usá-lo diretamente — NUNCA abra uma nova instância.\n') +
+            (isBrowserTarget
+              ? 'REGRA DE GUIAS DO NAVEGADOR: Analise TODAS as guias/abas já abertas na barra superior do navegador. Se o site pedido (ex.: WhatsApp, Gmail, YouTube) já estiver em uma guia aberta, CLIQUE nessa guia existente. NUNCA abra uma nova guia ("+" / Ctrl+T) nem digite a URL na barra de endereço se a guia já existir.\n'
+              : '') +
             'Regras: aja passo a passo usando as ferramentas de clique, digitação e teclado. ' +
             'Não tente enviar formulários, publicar, comprar, pagar, responder ou apagar arquivos sem marcar confirmação. ' +
             'Quando concluir a tarefa, responda em português do Brasil com um resumo curto do resultado.',
         },
         {
           inlineData: {
-            mimeType: 'image/png',
+            mimeType: 'image/jpeg',
             data: initialScreenshot,
           },
         },
@@ -527,7 +542,7 @@ export async function operarPrograma(
 
   let executedSteps = 0;
   let activeKeyIdx = 0;
-  let activeModelIdx = 0;
+  let activeModelIdx = cachedComputerUseModelIdx;
 
   for (let step = 0; step < MAX_STEPS; step += 1) {
     assertNotAborted();
@@ -542,6 +557,7 @@ export async function operarPrograma(
     );
     activeKeyIdx = callRes.keyIdx;
     activeModelIdx = callRes.modelIdx;
+    cachedComputerUseModelIdx = callRes.modelIdx;
     const response = callRes.response;
 
     const candidateContent = response.candidates?.[0]?.content;
@@ -580,9 +596,9 @@ export async function operarPrograma(
       const stepSummary = await executeComputerUseCall(call);
       executedSteps += 1;
       onStep(stepSummary);
-      await new Promise((r) => setTimeout(r, 350));
+      await new Promise((r) => setTimeout(r, 240));
 
-      initialScreenshot = await capturePrimaryScreenPngBase64();
+      initialScreenshot = await capturePrimaryScreenJpegBase64();
       responseParts.push({
         functionResponse: {
           id: call.id,
@@ -591,7 +607,7 @@ export async function operarPrograma(
           parts: [
             {
               inlineData: {
-                mimeType: 'image/png',
+                mimeType: 'image/jpeg',
                 data: initialScreenshot,
               },
             },
@@ -611,4 +627,109 @@ export async function operarPrograma(
     passosExecutados: executedSteps,
     resultado: 'Limite de passos do operador atingido. Confira o estado atual na tela.',
   };
+}
+
+export async function tirarPrint(
+  salvarDesktop = true,
+  copiarClipboard = true,
+  anchorWindow?: BrowserWindow | null,
+): Promise<Record<string, unknown>> {
+  const targetDisplay = resolveDisplayForWindow(anchorWindow);
+  const scale = targetDisplay.scaleFactor || 1;
+  const physW = Math.max(1, Math.round(targetDisplay.size.width * scale));
+  const physH = Math.max(1, Math.round(targetDisplay.size.height * scale));
+
+  const sources = await desktopCapturer.getSources({
+    types: ['screen'],
+    thumbnailSize: { width: physW, height: physH },
+  });
+  if (!sources || sources.length === 0) {
+    return { ok: false, erro: 'Não consegui capturar a tela.' };
+  }
+
+  const chosen = sources.find((s) => s.display_id === String(targetDisplay.id)) ?? sources[0];
+  const pngBuffer = chosen.thumbnail.toPNG();
+  if (!pngBuffer || pngBuffer.length === 0) {
+    return { ok: false, erro: 'Falha ao gerar imagem do print.' };
+  }
+
+  if (copiarClipboard) {
+    clipboard.writeImage(nativeImage.createFromBuffer(pngBuffer));
+  }
+
+  let savedPath: string | undefined;
+  if (salvarDesktop) {
+    const now = new Date();
+    const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(
+      now.getDate(),
+    ).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}-${String(
+      now.getMinutes(),
+    ).padStart(2, '0')}-${String(now.getSeconds()).padStart(2, '0')}`;
+    const filename = `print-cortana-${stamp}.png`;
+    savedPath = path.join(app.getPath('desktop'), filename);
+    fs.writeFileSync(savedPath, pngBuffer);
+  }
+
+  return {
+    ok: true,
+    caminho: savedPath,
+    copiadoParaClipboard: copiarClipboard,
+  };
+}
+
+export async function extrairTextoTela(
+  alvo?: string,
+  copiarClipboard = true,
+  anchorWindow?: BrowserWindow | null,
+): Promise<Record<string, unknown>> {
+  const candidateKeys = getCandidateKeys();
+  if (candidateKeys.length === 0) {
+    return { ok: false, erro: 'Nenhuma chave Gemini configurada para ler texto da tela.' };
+  }
+
+  const targetDisplay = resolveDisplayForWindow(anchorWindow);
+  const capture = await captureDisplayImageBase64(targetDisplay, 'jpeg');
+
+  const prompt = alvo?.trim()
+    ? `Extraia e transcreva APENAS o texto exato referente a "${alvo.trim()}" visível nesta captura de tela, sem comentários extras nem markdown.`
+    : 'Extraia e transcreva o texto principal (ou mensagem de erro/código) visível na janela em foco desta captura de tela, de forma fiel e sem comentários extras.';
+
+  try {
+    const callRes = await callWithModelAndKeyFallback(
+      candidateKeys,
+      SCREEN_VISION_MODEL_CHAIN,
+      0,
+      cachedVisionModelIdx,
+      [
+        {
+          role: 'user',
+          parts: [
+            { text: prompt },
+            {
+              inlineData: {
+                mimeType: 'image/jpeg',
+                data: capture.base64,
+              },
+            },
+          ],
+        },
+      ],
+    );
+    cachedVisionModelIdx = callRes.modelIdx;
+    const texto = callRes.response.text?.trim() ?? '';
+    if (!texto) {
+      return { ok: false, erro: 'Não encontrei texto legível na tela.' };
+    }
+    if (copiarClipboard) {
+      clipboard.writeText(texto);
+    }
+    return {
+      ok: true,
+      texto: texto.slice(0, 8000),
+      copiadoParaClipboard: copiarClipboard,
+    };
+  } catch (err) {
+    const info = classifyGenAiError(err);
+    return { ok: false, erro: info.message || 'Falha ao extrair texto da tela.' };
+  }
 }

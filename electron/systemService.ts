@@ -1203,3 +1203,18 @@ export async function minimizarTudo(): Promise<Record<string, unknown>> {
   await winKeyCombination(['WIN', 'D']);
   return { ok: true, acao: 'minimizar_tudo' };
 }
+
+export async function lerTextoSelecionado(): Promise<Record<string, unknown>> {
+  await winKeyCombination(['CTRL', 'C']);
+  await new Promise((r) => setTimeout(r, 120));
+  const texto = clipboard.readText() ?? '';
+  if (!texto.trim()) {
+    return { ok: true, vazio: true, texto: '' };
+  }
+  return {
+    ok: true,
+    vazio: false,
+    texto: texto.slice(0, 8000),
+    tamanho: texto.length,
+  };
+}

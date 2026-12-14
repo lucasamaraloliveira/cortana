@@ -145,7 +145,64 @@ export interface CortanaSettings {
   orbColor: OrbColorTheme;
   orbSize: OrbSizeOption;
   showCaptions: boolean;
+  startWithWindows: boolean;
+  wakeWordEnabled: boolean;
+  updateSource: string;
   onboardingCompleted: boolean;
+}
+
+export interface UpdateCheckResult {
+  ok: boolean;
+  available: boolean;
+  currentVersion: string;
+  installerPath?: string;
+  updatedAt?: string;
+  sourceLabel?: string;
+  erro?: string;
+}
+
+export interface TextAgentResponse {
+  ok: boolean;
+  reply?: string;
+  usedAi?: boolean;
+  stepsExecuted?: number;
+  fallbackToLocal?: boolean;
+  erro?: string;
+}
+
+export interface GoogleIntegrationStatus {
+  connected: boolean;
+  authMode?: 'browser' | 'oauth';
+  hasClientCredentials: boolean;
+  clientIdPreview?: string;
+  email?: string;
+  name?: string;
+  connectedAt?: string;
+  encryptionActive?: boolean;
+  apps: {
+    gmail: boolean;
+    calendar: boolean;
+    meet: boolean;
+  };
+}
+
+export interface WorkModeItem {
+  id: string;
+  name: string;
+  apps: string[];
+  urls: string[];
+  folders: string[];
+  minimizeOthers: boolean;
+  muteAudio: boolean;
+}
+
+export interface VoicePreviewResult {
+  ok: boolean;
+  audioBase64?: string;
+  mimeType?: string;
+  sampleRate?: number;
+  fallbackText?: string;
+  erro?: string;
 }
 
 export interface ClaudeCodeDonePayload {
@@ -257,7 +314,13 @@ export interface CortanaBridge {
   onCurrentAction: (callback: (live: LiveActionStatus | null) => void) => () => void;
   listSkills: () => Promise<MarkdownDocItem[]>;
   readSkill: (name: string) => Promise<Record<string, unknown>>;
+  saveSkill: (
+    nome: string,
+    conteudo: string,
+  ) => Promise<{ ok: boolean; list: MarkdownDocItem[]; erro?: string }>;
+  deleteSkill: (id: string) => Promise<{ ok: boolean; list: MarkdownDocItem[]; erro?: string }>;
   openSkillsFolder: () => Promise<Record<string, unknown>>;
+  onSkillsUpdated: (callback: (items: MarkdownDocItem[]) => void) => () => void;
   listNotes: () => Promise<MarkdownDocItem[]>;
   readNote: (name: string) => Promise<Record<string, unknown>>;
   saveNote: (
@@ -277,6 +340,17 @@ export interface CortanaBridge {
     skillName?: string;
     noteName?: string;
   }) => Promise<Record<string, unknown>>;
+  updateRoutine: (
+    id: string,
+    patch: {
+      title?: string;
+      prompt?: string;
+      time?: string;
+      scheduleType?: 'daily' | 'once';
+      skillName?: string;
+      noteName?: string;
+    },
+  ) => Promise<{ ok: boolean; list: RoutineItem[]; erro?: string }>;
   toggleRoutine: (idOrTitle: string, enabled?: boolean) => Promise<Record<string, unknown>>;
   deleteRoutine: (idOrTitle: string) => Promise<Record<string, unknown>>;
   testRoutineNow: (id: string) => Promise<Record<string, unknown>>;
@@ -337,7 +411,33 @@ export interface CortanaBridge {
   ) => Promise<Record<string, unknown>>;
   lerClipboard: () => Promise<Record<string, unknown>>;
   copiarClipboard: (texto: string) => Promise<Record<string, unknown>>;
+  lerTextoSelecionado: () => Promise<Record<string, unknown>>;
+  tirarPrint: (
+    salvarDesktop?: boolean,
+    copiarClipboard?: boolean,
+  ) => Promise<Record<string, unknown>>;
+  extrairTextoTela: (
+    alvo?: string,
+    copiarClipboard?: boolean,
+  ) => Promise<Record<string, unknown>>;
   minimizarTudo: () => Promise<Record<string, unknown>>;
+  previewVoice: (
+    voiceName: string,
+    assistantName?: string,
+    userName?: string,
+  ) => Promise<VoicePreviewResult>;
+  listWorkModes: () => Promise<WorkModeItem[]>;
+  saveWorkMode: (mode: Omit<WorkModeItem, 'id'> & { id?: string }) => Promise<WorkModeItem[]>;
+  deleteWorkMode: (id: string) => Promise<WorkModeItem[]>;
+  activateWorkMode: (nameOrId: string) => Promise<Record<string, unknown>>;
+  onWorkModesUpdated: (callback: (items: WorkModeItem[]) => void) => () => void;
+  runTextAgent: (
+    prompt: string,
+    history: Array<{ role: 'user' | 'assistant'; text: string }>,
+  ) => Promise<TextAgentResponse>;
+  checkForUpdates: (updateSource?: string) => Promise<UpdateCheckResult>;
+  installUpdate: (installerPath: string, silent?: boolean) => Promise<{ ok: boolean; erro?: string }>;
+  onUpdateAvailable: (callback: (info: UpdateCheckResult) => void) => () => void;
   abrirPasta: (pasta: string) => Promise<Record<string, unknown>>;
   abrirNoNavegadorPadrao: (url: string, navegador?: string) => Promise<Record<string, unknown>>;
   abrirSolucao: (alvo: string) => Promise<Record<string, unknown>>;
@@ -354,12 +454,75 @@ export interface CortanaBridge {
   onDiagramData: (callback: (payload: DiagramPayload) => void) => () => void;
   setVisionState: (enabled: boolean, fullScreen?: boolean) => void;
   onOverlayState: (callback: (payload: OverlayStatePayload) => void) => () => void;
+  getGoogleIntegrationStatus: () => Promise<GoogleIntegrationStatus>;
+  saveGoogleCredentials: (
+    clientId: string,
+    clientSecret?: string,
+  ) => Promise<{ ok: boolean; status: GoogleIntegrationStatus; erro?: string }>;
+  connectGoogleAccount: () => Promise<{
+    ok: boolean;
+    status: GoogleIntegrationStatus;
+    erro?: string;
+  }>;
+  connectGoogleBrowser: () => Promise<{
+    ok: boolean;
+    status: GoogleIntegrationStatus;
+    erro?: string;
+  }>;
+  cancelGoogleConnect: () => Promise<void>;
+  disconnectGoogleAccount: () => Promise<{ ok: boolean; status: GoogleIntegrationStatus }>;
+  setGoogleAppToggle: (
+    appKey: 'gmail' | 'calendar' | 'meet',
+    enabled: boolean,
+  ) => Promise<{ ok: boolean; status: GoogleIntegrationStatus; erro?: string }>;
+  onGoogleIntegrationUpdated: (callback: (status: GoogleIntegrationStatus) => void) => () => void;
+  gmailListarEmails: (consulta?: string, limite?: number) => Promise<Record<string, unknown>>;
+  gmailEnviarEmail: (
+    para: string,
+    assunto: string,
+    corpo: string,
+  ) => Promise<Record<string, unknown>>;
+  agendaListarEventos: (dias?: number, limite?: number) => Promise<Record<string, unknown>>;
+  agendaCriarEvento: (input: {
+    titulo: string;
+    inicioIso: string;
+    fimIso?: string;
+    descricao?: string;
+    criarMeet?: boolean;
+  }) => Promise<Record<string, unknown>>;
+  agendaRemoverEvento: (input: {
+    tituloOuId: string;
+    data?: string;
+  }) => Promise<Record<string, unknown>>;
+  meetCriarReuniao: (input?: {
+    titulo?: string;
+    inicioIso?: string;
+    duracaoMinutos?: number;
+  }) => Promise<Record<string, unknown>>;
   openPanel: (
-    tab?: 'memories' | 'history' | 'actions' | 'skills' | 'notes' | 'routines' | 'settings',
+    tab?:
+      | 'memories'
+      | 'history'
+      | 'actions'
+      | 'skills'
+      | 'notes'
+      | 'routines'
+      | 'modes'
+      | 'integrations'
+      | 'settings',
   ) => void;
   onPanelTab: (
     callback: (
-      tab: 'memories' | 'history' | 'actions' | 'skills' | 'notes' | 'routines' | 'settings',
+      tab:
+        | 'memories'
+        | 'history'
+        | 'actions'
+        | 'skills'
+        | 'notes'
+        | 'routines'
+        | 'modes'
+        | 'integrations'
+        | 'settings',
     ) => void,
   ) => () => void;
 }

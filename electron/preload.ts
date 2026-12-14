@@ -140,11 +140,69 @@ export type OrbSizeOption = 'small' | 'medium' | 'large';
 
 export interface CortanaSettings {
   assistantName: string;
+  userName: string;
   voiceName: string;
   orbColor: OrbColorTheme;
   orbSize: OrbSizeOption;
   showCaptions: boolean;
+  startWithWindows: boolean;
+  wakeWordEnabled: boolean;
+  updateSource: string;
   onboardingCompleted: boolean;
+}
+
+export interface UpdateCheckResult {
+  ok: boolean;
+  available: boolean;
+  currentVersion: string;
+  installerPath?: string;
+  updatedAt?: string;
+  sourceLabel?: string;
+  erro?: string;
+}
+
+export interface TextAgentResponse {
+  ok: boolean;
+  reply?: string;
+  usedAi?: boolean;
+  stepsExecuted?: number;
+  fallbackToLocal?: boolean;
+  erro?: string;
+}
+
+export interface GoogleIntegrationStatus {
+  connected: boolean;
+  authMode?: 'browser' | 'oauth';
+  hasClientCredentials: boolean;
+  clientIdPreview?: string;
+  email?: string;
+  name?: string;
+  connectedAt?: string;
+  encryptionActive?: boolean;
+  apps: {
+    gmail: boolean;
+    calendar: boolean;
+    meet: boolean;
+  };
+}
+
+export interface WorkModeItem {
+  id: string;
+  name: string;
+  apps: string[];
+  urls: string[];
+  folders: string[];
+  minimizeOthers: boolean;
+  muteAudio: boolean;
+}
+
+export interface VoicePreviewResult {
+  ok: boolean;
+  audioBase64?: string;
+  mimeType?: string;
+  sampleRate?: number;
+  fallbackText?: string;
+  erro?: string;
 }
 
 export interface ClaudeCodeDonePayload {
@@ -228,7 +286,13 @@ export interface CortanaBridge {
   onCurrentAction: (callback: (live: LiveActionStatus | null) => void) => () => void;
   listSkills: () => Promise<MarkdownDocItem[]>;
   readSkill: (name: string) => Promise<Record<string, unknown>>;
+  saveSkill: (
+    nome: string,
+    conteudo: string,
+  ) => Promise<{ ok: boolean; list: MarkdownDocItem[]; erro?: string }>;
+  deleteSkill: (id: string) => Promise<{ ok: boolean; list: MarkdownDocItem[]; erro?: string }>;
   openSkillsFolder: () => Promise<Record<string, unknown>>;
+  onSkillsUpdated: (callback: (items: MarkdownDocItem[]) => void) => () => void;
   listNotes: () => Promise<MarkdownDocItem[]>;
   readNote: (name: string) => Promise<Record<string, unknown>>;
   saveNote: (
@@ -248,6 +312,17 @@ export interface CortanaBridge {
     skillName?: string;
     noteName?: string;
   }) => Promise<Record<string, unknown>>;
+  updateRoutine: (
+    id: string,
+    patch: {
+      title?: string;
+      prompt?: string;
+      time?: string;
+      scheduleType?: 'daily' | 'once';
+      skillName?: string;
+      noteName?: string;
+    },
+  ) => Promise<{ ok: boolean; list: RoutineItem[]; erro?: string }>;
   toggleRoutine: (idOrTitle: string, enabled?: boolean) => Promise<Record<string, unknown>>;
   deleteRoutine: (idOrTitle: string) => Promise<Record<string, unknown>>;
   testRoutineNow: (id: string) => Promise<Record<string, unknown>>;
@@ -308,7 +383,78 @@ export interface CortanaBridge {
   ) => Promise<Record<string, unknown>>;
   lerClipboard: () => Promise<Record<string, unknown>>;
   copiarClipboard: (texto: string) => Promise<Record<string, unknown>>;
+  lerTextoSelecionado: () => Promise<Record<string, unknown>>;
+  tirarPrint: (
+    salvarDesktop?: boolean,
+    copiarClipboard?: boolean,
+  ) => Promise<Record<string, unknown>>;
+  extrairTextoTela: (
+    alvo?: string,
+    copiarClipboard?: boolean,
+  ) => Promise<Record<string, unknown>>;
   minimizarTudo: () => Promise<Record<string, unknown>>;
+  previewVoice: (
+    voiceName: string,
+    assistantName?: string,
+    userName?: string,
+  ) => Promise<VoicePreviewResult>;
+  listWorkModes: () => Promise<WorkModeItem[]>;
+  saveWorkMode: (mode: Omit<WorkModeItem, 'id'> & { id?: string }) => Promise<WorkModeItem[]>;
+  deleteWorkMode: (id: string) => Promise<WorkModeItem[]>;
+  activateWorkMode: (nameOrId: string) => Promise<Record<string, unknown>>;
+  onWorkModesUpdated: (callback: (items: WorkModeItem[]) => void) => () => void;
+  runTextAgent: (
+    prompt: string,
+    history: Array<{ role: 'user' | 'assistant'; text: string }>,
+  ) => Promise<TextAgentResponse>;
+  checkForUpdates: (updateSource?: string) => Promise<UpdateCheckResult>;
+  installUpdate: (installerPath: string, silent?: boolean) => Promise<{ ok: boolean; erro?: string }>;
+  onUpdateAvailable: (callback: (info: UpdateCheckResult) => void) => () => void;
+  getGoogleIntegrationStatus: () => Promise<GoogleIntegrationStatus>;
+  saveGoogleCredentials: (
+    clientId: string,
+    clientSecret?: string,
+  ) => Promise<{ ok: boolean; status: GoogleIntegrationStatus; erro?: string }>;
+  connectGoogleAccount: () => Promise<{
+    ok: boolean;
+    status: GoogleIntegrationStatus;
+    erro?: string;
+  }>;
+  connectGoogleBrowser: () => Promise<{
+    ok: boolean;
+    status: GoogleIntegrationStatus;
+    erro?: string;
+  }>;
+  cancelGoogleConnect: () => Promise<void>;
+  disconnectGoogleAccount: () => Promise<{ ok: boolean; status: GoogleIntegrationStatus }>;
+  setGoogleAppToggle: (
+    appKey: 'gmail' | 'calendar' | 'meet',
+    enabled: boolean,
+  ) => Promise<{ ok: boolean; status: GoogleIntegrationStatus; erro?: string }>;
+  onGoogleIntegrationUpdated: (callback: (status: GoogleIntegrationStatus) => void) => () => void;
+  gmailListarEmails: (consulta?: string, limite?: number) => Promise<Record<string, unknown>>;
+  gmailEnviarEmail: (
+    para: string,
+    assunto: string,
+    corpo: string,
+  ) => Promise<Record<string, unknown>>;
+  agendaListarEventos: (dias?: number, limite?: number) => Promise<Record<string, unknown>>;
+  agendaCriarEvento: (input: {
+    titulo: string;
+    inicioIso: string;
+    fimIso?: string;
+    descricao?: string;
+    criarMeet?: boolean;
+  }) => Promise<Record<string, unknown>>;
+  agendaRemoverEvento: (input: {
+    tituloOuId: string;
+    data?: string;
+  }) => Promise<Record<string, unknown>>;
+  meetCriarReuniao: (input?: {
+    titulo?: string;
+    inicioIso?: string;
+    duracaoMinutos?: number;
+  }) => Promise<Record<string, unknown>>;
   abrirPasta: (pasta: string) => Promise<Record<string, unknown>>;
   abrirNoNavegadorPadrao: (url: string, navegador?: string) => Promise<Record<string, unknown>>;
   abrirSolucao: (alvo: string) => Promise<Record<string, unknown>>;
@@ -326,11 +472,29 @@ export interface CortanaBridge {
   setVisionState: (enabled: boolean, fullScreen?: boolean) => void;
   onOverlayState: (callback: (payload: OverlayStatePayload) => void) => () => void;
   openPanel: (
-    tab?: 'memories' | 'history' | 'actions' | 'skills' | 'notes' | 'routines' | 'settings',
+    tab?:
+      | 'memories'
+      | 'history'
+      | 'actions'
+      | 'skills'
+      | 'notes'
+      | 'routines'
+      | 'modes'
+      | 'integrations'
+      | 'settings',
   ) => void;
   onPanelTab: (
     callback: (
-      tab: 'memories' | 'history' | 'actions' | 'skills' | 'notes' | 'routines' | 'settings',
+      tab:
+        | 'memories'
+        | 'history'
+        | 'actions'
+        | 'skills'
+        | 'notes'
+        | 'routines'
+        | 'modes'
+        | 'integrations'
+        | 'settings',
     ) => void,
   ) => () => void;
 }
@@ -399,7 +563,12 @@ const bridge: CortanaBridge = {
     subscribe('cortana:current-action', callback),
   listSkills: () => ipcRenderer.invoke('cortana:list-skills'),
   readSkill: (name: string) => ipcRenderer.invoke('cortana:read-skill', name),
+  saveSkill: (nome: string, conteudo: string) =>
+    ipcRenderer.invoke('cortana:save-skill', { nome, conteudo }),
+  deleteSkill: (id: string) => ipcRenderer.invoke('cortana:delete-skill', id),
   openSkillsFolder: () => ipcRenderer.invoke('cortana:open-skills-folder'),
+  onSkillsUpdated: (callback: (items: MarkdownDocItem[]) => void) =>
+    subscribe('cortana:skills-updated', callback),
   listNotes: () => ipcRenderer.invoke('cortana:list-notes'),
   readNote: (name: string) => ipcRenderer.invoke('cortana:read-note', name),
   saveNote: (nome: string, conteudo: string, modo = 'substituir') =>
@@ -409,6 +578,7 @@ const bridge: CortanaBridge = {
     subscribe('cortana:notes-updated', callback),
   listRoutines: () => ipcRenderer.invoke('cortana:list-routines'),
   createRoutine: (input) => ipcRenderer.invoke('cortana:create-routine', input),
+  updateRoutine: (id, patch) => ipcRenderer.invoke('cortana:update-routine', { id, patch }),
   toggleRoutine: (idOrTitle: string, enabled?: boolean) =>
     ipcRenderer.invoke('cortana:toggle-routine', { idOrTitle, enabled }),
   deleteRoutine: (idOrTitle: string) => ipcRenderer.invoke('cortana:delete-routine', idOrTitle),
@@ -469,7 +639,63 @@ const bridge: CortanaBridge = {
     ipcRenderer.invoke('cortana:ajustar-volume', { acao, passos }),
   lerClipboard: () => ipcRenderer.invoke('cortana:ler-clipboard'),
   copiarClipboard: (texto: string) => ipcRenderer.invoke('cortana:copiar-clipboard', texto),
+  lerTextoSelecionado: () => ipcRenderer.invoke('cortana:ler-texto-selecionado'),
+  tirarPrint: (salvarDesktop = true, copiarClipboard = true) =>
+    ipcRenderer.invoke('cortana:tirar-print', { salvarDesktop, copiarClipboard }),
+  extrairTextoTela: (alvo?: string, copiarClipboard = true) =>
+    ipcRenderer.invoke('cortana:extrair-texto-tela', { alvo, copiarClipboard }),
   minimizarTudo: () => ipcRenderer.invoke('cortana:minimizar-tudo'),
+  previewVoice: (voiceName: string, assistantName?: string, userName?: string) =>
+    ipcRenderer.invoke('cortana:preview-voice', { voiceName, assistantName, userName }),
+  listWorkModes: () => ipcRenderer.invoke('cortana:list-work-modes'),
+  saveWorkMode: (mode: Omit<WorkModeItem, 'id'> & { id?: string }) =>
+    ipcRenderer.invoke('cortana:save-work-mode', mode),
+  deleteWorkMode: (id: string) => ipcRenderer.invoke('cortana:delete-work-mode', id),
+  activateWorkMode: (nameOrId: string) =>
+    ipcRenderer.invoke('cortana:activate-work-mode', nameOrId),
+  onWorkModesUpdated: (callback: (items: WorkModeItem[]) => void) =>
+    subscribe('cortana:work-modes-updated', callback),
+  runTextAgent: (
+    prompt: string,
+    history: Array<{ role: 'user' | 'assistant'; text: string }>,
+  ) => ipcRenderer.invoke('cortana:run-text-agent', { prompt, history }),
+  checkForUpdates: (updateSource?: string) =>
+    ipcRenderer.invoke('cortana:check-for-updates', updateSource),
+  installUpdate: (installerPath: string, silent = true) =>
+    ipcRenderer.invoke('cortana:install-update', { installerPath, silent }),
+  onUpdateAvailable: (callback: (info: UpdateCheckResult) => void) =>
+    subscribe('cortana:update-available', callback),
+  getGoogleIntegrationStatus: () => ipcRenderer.invoke('cortana:google-status'),
+  saveGoogleCredentials: (clientId: string, clientSecret?: string) =>
+    ipcRenderer.invoke('cortana:google-save-credentials', { clientId, clientSecret }),
+  connectGoogleAccount: () => ipcRenderer.invoke('cortana:google-connect'),
+  connectGoogleBrowser: () => ipcRenderer.invoke('cortana:google-connect-browser'),
+  cancelGoogleConnect: () => ipcRenderer.invoke('cortana:google-cancel-connect'),
+  disconnectGoogleAccount: () => ipcRenderer.invoke('cortana:google-disconnect'),
+  setGoogleAppToggle: (appKey: 'gmail' | 'calendar' | 'meet', enabled: boolean) =>
+    ipcRenderer.invoke('cortana:google-toggle-app', { appKey, enabled }),
+  onGoogleIntegrationUpdated: (callback: (status: GoogleIntegrationStatus) => void) =>
+    subscribe('cortana:google-integration-updated', callback),
+  gmailListarEmails: (consulta?: string, limite = 6) =>
+    ipcRenderer.invoke('cortana:gmail-listar-emails', { consulta, limite }),
+  gmailEnviarEmail: (para: string, assunto: string, corpo: string) =>
+    ipcRenderer.invoke('cortana:gmail-enviar-email', { para, assunto, corpo }),
+  agendaListarEventos: (dias = 7, limite = 10) =>
+    ipcRenderer.invoke('cortana:agenda-listar-eventos', { dias, limite }),
+  agendaCriarEvento: (input: {
+    titulo: string;
+    inicioIso: string;
+    fimIso?: string;
+    descricao?: string;
+    criarMeet?: boolean;
+  }) => ipcRenderer.invoke('cortana:agenda-criar-evento', input),
+  agendaRemoverEvento: (input: { tituloOuId: string; data?: string }) =>
+    ipcRenderer.invoke('cortana:agenda-remover-evento', input),
+  meetCriarReuniao: (input?: {
+    titulo?: string;
+    inicioIso?: string;
+    duracaoMinutos?: number;
+  }) => ipcRenderer.invoke('cortana:meet-criar-reuniao', input ?? {}),
   abrirPasta: (pasta: string) => ipcRenderer.invoke('cortana:abrir-pasta', pasta),
   abrirNoNavegadorPadrao: (url: string, navegador?: string) =>
     ipcRenderer.invoke('cortana:abrir-navegador-padrao', navegador ? { url, navegador } : url),

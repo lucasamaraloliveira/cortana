@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { screen } from 'electron';
 
 function normalizeWindowQuery(text: string): string {
@@ -14,28 +14,188 @@ function escapePsSingleQuoted(value: string): string {
   return value.replace(/'/g, "''");
 }
 
-function runPowerShell(script: string, sta = false): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const encoded = Buffer.from(script, 'utf16le').toString('base64');
-    const args = ['-NoProfile', '-NonInteractive'];
-    if (sta) {
-      args.push('-STA');
-    }
-    args.push('-EncodedCommand', encoded);
+interface PendingPsTask {
+  id: string;
+  script: string;
+  resolve: (value: string) => void;
+  reject: (err: Error) => void;
+  timeoutId: NodeJS.Timeout;
+}
 
-    execFile(
-      'powershell.exe',
-      args,
-      { windowsHide: true, timeout: 15_000 },
-      (error, stdout, stderr) => {
-        if (error) {
-          reject(new Error(stderr?.trim() || error.message));
-          return;
-        }
-        resolve(stdout.trim());
-      },
-    );
+let psWorker: ChildProcessWithoutNullStreams | null = null;
+let psStdoutBuffer = '';
+let psQueue: PendingPsTask[] = [];
+let psActiveTask: PendingPsTask | null = null;
+let psTaskSeq = 0;
+
+function resetPsWorker(reason: string): void {
+  if (psActiveTask) {
+    clearTimeout(psActiveTask.timeoutId);
+    psActiveTask.reject(new Error(reason));
+    psActiveTask = null;
+  }
+  while (psQueue.length > 0) {
+    const task = psQueue.shift()!;
+    clearTimeout(task.timeoutId);
+    task.reject(new Error(reason));
+  }
+  if (psWorker) {
+    try {
+      psWorker.kill();
+    } catch {
+      // Ignora
+    }
+    psWorker = null;
+  }
+  psStdoutBuffer = '';
+}
+
+function dispatchNextPsTask(): void {
+  if (psActiveTask || psQueue.length === 0) return;
+  const worker = ensurePsWorker();
+  const next = psQueue.shift()!;
+  psActiveTask = next;
+
+  const okMarker = `__CORTANA_OK_${next.id}__`;
+  const errMarker = `__CORTANA_ERR_${next.id}__:`;
+  const wrapped = `
+try {
+  $__out = & {
+${next.script}
+  } | Out-String
+  if ($__out) { [Console]::Out.Write($__out) }
+  [Console]::Out.WriteLine('${okMarker}')
+} catch {
+  $__msg = ($_.Exception.Message -replace "[\\r\\n]+", " ")
+  [Console]::Out.WriteLine('${errMarker}' + $__msg)
+}
+`;
+  const b64 = Buffer.from(wrapped, 'utf16le').toString('base64');
+  const cmdLine = `& ([scriptblock]::Create([System.Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('${b64}'))))\n`;
+  worker.stdin.write(cmdLine);
+}
+
+function handlePsStdoutChunk(chunk: Buffer): void {
+  psStdoutBuffer += chunk.toString('utf8');
+  if (!psActiveTask) {
+    // Descarta ruido antes da primeira tarefa
+    if (psStdoutBuffer.length > 65536) psStdoutBuffer = '';
+    return;
+  }
+
+  const okMarker = `__CORTANA_OK_${psActiveTask.id}__`;
+  const errMarker = `__CORTANA_ERR_${psActiveTask.id}__:`;
+
+  const okIdx = psStdoutBuffer.indexOf(okMarker);
+  if (okIdx !== -1) {
+    const output = psStdoutBuffer.slice(0, okIdx).trim();
+    const afterIdx = okIdx + okMarker.length;
+    psStdoutBuffer = psStdoutBuffer.slice(afterIdx).replace(/^\r?\n/, '');
+    const done = psActiveTask;
+    psActiveTask = null;
+    clearTimeout(done.timeoutId);
+    done.resolve(output);
+    dispatchNextPsTask();
+    return;
+  }
+
+  const errIdx = psStdoutBuffer.indexOf(errMarker);
+  if (errIdx !== -1) {
+    const lineEnd = psStdoutBuffer.indexOf('\n', errIdx);
+    if (lineEnd === -1) return; // Aguarda fim da linha de erro
+    const errMsg = psStdoutBuffer
+      .slice(errIdx + errMarker.length, lineEnd)
+      .trim();
+    psStdoutBuffer = psStdoutBuffer.slice(lineEnd + 1);
+    const done = psActiveTask;
+    psActiveTask = null;
+    clearTimeout(done.timeoutId);
+    done.reject(new Error(errMsg || 'Falha ao executar comando Win32.'));
+    dispatchNextPsTask();
+  }
+}
+
+function ensurePsWorker(): ChildProcessWithoutNullStreams {
+  if (psWorker && !psWorker.killed && psWorker.exitCode === null) {
+    return psWorker;
+  }
+
+  const child = spawn(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-STA', '-NoExit', '-Command', '-'],
+    { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] },
+  );
+  psWorker = child;
+  psStdoutBuffer = '';
+
+  child.stdout.on('data', (chunk: Buffer) => {
+    handlePsStdoutChunk(chunk);
   });
+
+  child.stderr.on('data', () => {
+    // Erros são capturados pelo try/catch do wrapper e enviados via stdout
+  });
+
+  child.on('exit', () => {
+    if (psWorker === child) {
+      resetPsWorker('Worker PowerShell encerrado inesperadamente.');
+    }
+  });
+
+  // Compila WIN32_CSHARP uma única vez nesta sessão persistente
+  const initId = `init_${++psTaskSeq}`;
+  const initWrapped = `
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+${WIN32_CSHARP}
+[Console]::Out.WriteLine('__CORTANA_OK_${initId}__')
+`;
+  const initTask: PendingPsTask = {
+    id: initId,
+    script: initWrapped,
+    resolve: () => {},
+    reject: () => {},
+    timeoutId: setTimeout(() => {
+      if (psActiveTask?.id === initId) {
+        resetPsWorker('Timeout ao inicializar worker PowerShell.');
+      }
+    }, 15_000),
+  };
+  psActiveTask = initTask;
+  const b64 = Buffer.from(initWrapped, 'utf16le').toString('base64');
+  child.stdin.write(
+    `& ([scriptblock]::Create([System.Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('${b64}'))))\n`,
+  );
+
+  return child;
+}
+
+function runPowerShell(script: string, _sta = false): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const id = String(++psTaskSeq);
+    const timeoutId = setTimeout(() => {
+      if (psActiveTask?.id === id) {
+        resetPsWorker('Tempo esgotado no comando Win32.');
+      } else {
+        psQueue = psQueue.filter((t) => t.id !== id);
+        reject(new Error('Tempo esgotado na fila Win32.'));
+      }
+    }, 15_000);
+
+    psQueue.push({ id, script, resolve, reject, timeoutId });
+    dispatchNextPsTask();
+  });
+}
+
+export function warmWinInputWorker(): void {
+  try {
+    ensurePsWorker();
+  } catch {
+    // Ignora falha ao pré-aquecer
+  }
+}
+
+export function disposeWinInputWorker(): void {
+  resetPsWorker('Worker encerrado.');
 }
 
 const WIN32_CSHARP = `
@@ -297,7 +457,6 @@ export async function stripWindowCaptionAndFrame(hwndBuffer: Buffer): Promise<vo
 
   try {
     await runPowerShell(`
-${WIN32_CSHARP}
 [CortanaWin32]::StripCaptionAndFrame([IntPtr](${hwndNum.toString()}))
 `);
   } catch (err) {
@@ -321,7 +480,6 @@ export async function moveWindowToPrimaryDisplay(
     .join(', ');
 
   const script = `
-${WIN32_CSHARP}
 $ownPid = ${process.pid}
 $targetHwnd = [IntPtr]::Zero
 $targetPid = ${pid && Number.isFinite(pid) ? pid : 0}
@@ -457,7 +615,6 @@ export interface VisibleWindowInfo {
 
 export async function listVisibleWindows(): Promise<VisibleWindowInfo[]> {
   const out = await runPowerShell(`
-${WIN32_CSHARP}
 $entries = [CortanaWin32]::ListVisibleTopWindows(${process.pid})
 $items = $entries | ForEach-Object {
   [PSCustomObject]@{
@@ -546,7 +703,6 @@ export async function controlWindowByName(
             : 'if ([CortanaWin32]::IsIconic($h)) { [CortanaWin32]::ShowWindow($h, 9) | Out-Null }';
 
     await runPowerShell(`
-${WIN32_CSHARP}
 $h = [IntPtr](${match.handle})
 ${showCmd}
 ${shouldFocus ? '[CortanaWin32]::BringWindowToTop($h) | Out-Null\n[CortanaWin32]::SetForegroundWindow($h) | Out-Null' : ''}
@@ -589,7 +745,6 @@ Start-Sleep -Milliseconds 60
 `;
 
   await runPowerShell(`
-${WIN32_CSHARP}
 [CortanaWin32]::SetCursorPos(${rx}, ${ry}) | Out-Null
 Start-Sleep -Milliseconds 40
 ${clickSnippet}
@@ -600,7 +755,6 @@ export async function winRightClickAt(x: number, y: number): Promise<void> {
   const rx = Math.round(x);
   const ry = Math.round(y);
   await runPowerShell(`
-${WIN32_CSHARP}
 [CortanaWin32]::SetCursorPos(${rx}, ${ry}) | Out-Null
 Start-Sleep -Milliseconds 40
 [CortanaWin32]::mouse_event(0x0008, 0, 0, 0, [UIntPtr]::Zero)
@@ -610,7 +764,6 @@ Start-Sleep -Milliseconds 40
 
 export async function winHoverAt(x: number, y: number): Promise<void> {
   await runPowerShell(`
-${WIN32_CSHARP}
 [CortanaWin32]::SetCursorPos(${Math.round(x)}, ${Math.round(y)}) | Out-Null
 `);
 }
@@ -634,7 +787,6 @@ Start-Sleep -Milliseconds 80
 
   return `
 Add-Type -AssemblyName System.Windows.Forms
-${WIN32_CSHARP}
 ${clickSnippet}
 if (${clearBeforeTyping ? '$true' : '$false'}) {
   [CortanaWin32]::keybd_event(0x11, 0, 0, [UIntPtr]::Zero)
@@ -701,7 +853,6 @@ export async function winTypeTextFocused(
 export async function winTapVirtualKey(vkCode: number, repeat = 1): Promise<void> {
   const count = Math.max(1, Math.min(20, Math.round(repeat)));
   await runPowerShell(`
-${WIN32_CSHARP}
 for ($i = 0; $i -lt ${count}; $i++) {
   [CortanaWin32]::keybd_event([byte]${vkCode}, 0, 0, [UIntPtr]::Zero)
   [CortanaWin32]::keybd_event([byte]${vkCode}, 0, 2, [UIntPtr]::Zero)
@@ -722,7 +873,6 @@ export async function winKeyCombination(keys: string[]): Promise<void> {
     .join('\n');
 
   await runPowerShell(`
-${WIN32_CSHARP}
 ${downLines}
 Start-Sleep -Milliseconds 40
 ${upLines}
@@ -737,7 +887,6 @@ export async function winScrollAt(
 ): Promise<void> {
   const delta = direction === 'up' ? Math.abs(magnitude) : -Math.abs(magnitude);
   await runPowerShell(`
-${WIN32_CSHARP}
 [CortanaWin32]::SetCursorPos(${Math.round(x)}, ${Math.round(y)}) | Out-Null
 Start-Sleep -Milliseconds 30
 [CortanaWin32]::mouse_event(0x0800, 0, 0, ${Math.round(delta)}, [UIntPtr]::Zero)
@@ -751,7 +900,6 @@ export async function winDragAndDrop(
   y2: number,
 ): Promise<void> {
   await runPowerShell(`
-${WIN32_CSHARP}
 [CortanaWin32]::SetCursorPos(${Math.round(x1)}, ${Math.round(y1)}) | Out-Null
 Start-Sleep -Milliseconds 50
 [CortanaWin32]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)

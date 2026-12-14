@@ -1,10 +1,11 @@
-import { useEffect, useRef, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import type { LocalChatMessage } from '../lib/localFallback';
 
 interface LocalChatPanelProps {
   messages: LocalChatMessage[];
   inputValue: string;
   busy: boolean;
+  aiPowered?: boolean;
   assistantName?: string;
   onInputChange: (value: string) => void;
   onSubmit: (e: FormEvent) => void;
@@ -17,6 +18,7 @@ export function LocalChatPanel({
   messages,
   inputValue,
   busy,
+  aiPowered = true,
   assistantName = 'Cortana',
   onInputChange,
   onSubmit,
@@ -26,6 +28,30 @@ export function LocalChatPanel({
 }: LocalChatPanelProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const latestMsgRef = useRef<HTMLDivElement | null>(null);
+  const [historyCursor, setHistoryCursor] = useState<number | null>(null);
+
+  const userSentHistory = messages.filter((m) => m.role === 'user').map((m) => m.text);
+
+  const handleInputKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (userSentHistory.length === 0) return;
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      const nextIdx =
+        historyCursor === null ? userSentHistory.length - 1 : Math.max(0, historyCursor - 1);
+      setHistoryCursor(nextIdx);
+      onInputChange(userSentHistory[nextIdx] ?? '');
+    } else if (e.key === 'ArrowDown' && historyCursor !== null) {
+      e.preventDefault();
+      if (historyCursor >= userSentHistory.length - 1) {
+        setHistoryCursor(null);
+        onInputChange('');
+      } else {
+        const nextIdx = historyCursor + 1;
+        setHistoryCursor(nextIdx);
+        onInputChange(userSentHistory[nextIdx] ?? '');
+      }
+    }
+  };
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -42,9 +68,19 @@ export function LocalChatPanel({
       className="mb-1.5 flex w-full max-w-[316px] flex-col rounded-2xl border border-amber-400/35 bg-slate-950/92 p-2.5 shadow-2xl backdrop-blur-md"
     >
       <div className="mb-1.5 flex items-center justify-between gap-2">
-        <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200">
-          <span className="inline-block h-1.5 w-1.5 rounded-full bg-amber-400" />
-          Modo Texto · Sem IA
+        <span
+          className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+            aiPowered
+              ? 'border-cyan-400/35 bg-cyan-500/15 text-cyan-200'
+              : 'border-amber-400/35 bg-amber-500/15 text-amber-200'
+          }`}
+        >
+          <span
+            className={`inline-block h-1.5 w-1.5 rounded-full ${
+              aiPowered ? 'bg-cyan-400' : 'bg-amber-400'
+            }`}
+          />
+          {aiPowered ? 'Modo Texto · IA + Encadeado' : 'Modo Texto · Local Encadeado'}
         </span>
 
         {messages.length > 0 && (
@@ -64,7 +100,7 @@ export function LocalChatPanel({
         aria-live="polite"
         aria-label="Mensagens da conversa local"
         data-interactive="true"
-        className="local-chat-scroll select-text flex max-h-[160px] min-h-[72px] flex-col gap-1.5 overflow-y-auto pr-1 text-[11px] leading-relaxed"
+        className="local-chat-scroll select-text flex max-h-[210px] min-h-[72px] flex-col gap-1.5 overflow-y-auto pr-1 text-[11px] leading-relaxed"
       >
         {messages.map((msg, idx) => {
           const isUser = msg.role === 'user';
@@ -91,22 +127,32 @@ export function LocalChatPanel({
                 >
                   {isUser ? 'Você:' : `${assistantName}:`}
                 </span>
-                <span>{msg.text}</span>
+                <span className="whitespace-pre-line">{msg.text}</span>
               </div>
             </div>
           );
         })}
       </div>
 
-      <form onSubmit={onSubmit} className="mt-2 flex items-center gap-1.5">
+      <form
+        onSubmit={(e) => {
+          setHistoryCursor(null);
+          onSubmit(e);
+        }}
+        className="mt-2 flex items-center gap-1.5"
+      >
         <input
           ref={inputRef}
           type="text"
           aria-label={`Mensagem para ${assistantName}`}
           data-interactive="true"
           value={inputValue}
-          onChange={(e) => onInputChange(e.target.value)}
-          placeholder="Ex: abre o chrome, youtube, solução..."
+          onChange={(e) => {
+            setHistoryCursor(null);
+            onInputChange(e.target.value);
+          }}
+          onKeyDown={handleInputKeyDown}
+          placeholder="Ex: abre o chrome e seleciona o perfil..."
           className="min-w-0 flex-1 rounded-lg border border-white/15 bg-slate-900 px-2.5 py-1.5 text-[11px] text-slate-100 placeholder:text-slate-500 outline-none focus:border-cyan-400"
         />
         <button
@@ -115,7 +161,7 @@ export function LocalChatPanel({
           disabled={busy}
           className="rounded-lg bg-cyan-500/25 px-2.5 py-1.5 text-[11px] font-medium text-cyan-100 transition-colors hover:bg-cyan-500/35 disabled:opacity-50 cursor-pointer"
         >
-          Enviar
+          {busy ? '...' : 'Enviar'}
         </button>
       </form>
 

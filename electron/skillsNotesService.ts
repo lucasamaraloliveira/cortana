@@ -230,6 +230,65 @@ export function saveNote(
   };
 }
 
+export function saveSkill(
+  name: string,
+  content: string,
+): { ok: boolean; skill?: MarkdownDocItem; list: MarkdownDocItem[]; erro?: string } {
+  const cleanName = name.trim();
+  const cleanContent = content.trim();
+  if (!cleanName) {
+    return { ok: false, list: listSkills(), erro: 'Informe o nome da skill.' };
+  }
+  if (!cleanContent) {
+    return { ok: false, list: listSkills(), erro: 'Informe o conteúdo da skill.' };
+  }
+
+  const skillsDir = getSkillsDir();
+  fs.mkdirSync(skillsDir, { recursive: true });
+
+  const existing = readSkill(cleanName);
+  const slug = existing?.id || normalizeDocKey(cleanName) || 'skill';
+  const filename = existing?.filename || `${slug}.md`;
+  const targetPath = path.join(skillsDir, filename);
+
+  fs.writeFileSync(targetPath, `${cleanContent}\n`, 'utf-8');
+  const stat = fs.statSync(targetPath);
+  const { title, summary } = extractTitleAndSummary(filename, cleanContent);
+
+  const skill: MarkdownDocItem = {
+    id: slug,
+    filename,
+    title,
+    summary,
+    content: `${cleanContent}\n`,
+    updatedAt: stat.mtime.toISOString(),
+    filePath: targetPath,
+  };
+
+  return { ok: true, skill, list: listSkills() };
+}
+
+export function deleteSkill(
+  idOrName: string,
+): { ok: boolean; list: MarkdownDocItem[]; erro?: string } {
+  const existing = readSkill(idOrName);
+  if (!existing) {
+    return { ok: false, list: listSkills(), erro: 'Skill não encontrada.' };
+  }
+  try {
+    if (fs.existsSync(existing.filePath)) {
+      fs.unlinkSync(existing.filePath);
+    }
+    return { ok: true, list: listSkills() };
+  } catch (err) {
+    return {
+      ok: false,
+      list: listSkills(),
+      erro: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export async function openSkillsFolder(): Promise<Record<string, unknown>> {
   const dir = getSkillsDir();
   fs.mkdirSync(dir, { recursive: true });
